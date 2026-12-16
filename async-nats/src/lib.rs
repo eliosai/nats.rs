@@ -234,8 +234,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LANG: &str = "rust";
 const MAX_PENDING_PINGS: u64 = 2;
 const MULTIPLEXER_SID: u64 = 0;
+/// Slots of the channel carrying events to the event callback.
+const EVENT_CAPACITY: usize = 128;
 /// Event channel slots a slow consumer report leaves free for every other event.
-const RESERVED_EVENTS: usize = 64;
+const RESERVED_EVENTS: usize = EVENT_CAPACITY / 2;
 pub(crate) const DEFAULT_SERVER_MAX_PAYLOAD: usize = 1024 * 1024;
 
 /// A re-export of the `rustls` crate used in this crate,
@@ -533,8 +535,7 @@ impl ConnectionHandler {
 
             #[cold]
             fn ping(&mut self) -> Poll<ExitReason> {
-                let handler = &mut *self.handler;
-                let pending_pings = handler.pings_sent.saturating_sub(handler.pongs_received) + 1;
+                let pending_pings = self.handler.pending_pings() + 1;
 
                 if pending_pings > MAX_PENDING_PINGS {
                     debug!(
@@ -545,7 +546,7 @@ impl ConnectionHandler {
 
                     Poll::Ready(ExitReason::Disconnected(None))
                 } else {
-                    handler.ping();
+                    self.handler.ping();
 
                     Poll::Pending
                 }
@@ -692,15 +693,18 @@ impl ConnectionHandler {
                 receiver,
                 recv_buf: &mut recv_buf,
             };
-            match process.await {
+            let reason = match process.await {
                 ExitReason::Disconnected(_) | ExitReason::ReconnectRequested
                     if self.draining.is_some() =>
                 {
-                    // The drain fails: its observers drop unanswered with the handler
+                    // The drain fails: its observers drop unanswered
                     debug!("disconnected while draining");
-                    self.connector.events_tx.try_send(Event::Closed).ok();
-                    break;
+                    self.drain_observers.clear();
+                    ExitReason::Closed
                 }
+                reason => reason,
+            };
+            match reason {
                 ExitReason::Disconnected(err) => {
                     debug!(error = ?err, "disconnected");
                     if self.handle_disconnect().await.is_err() {
@@ -739,14 +743,7 @@ impl ConnectionHandler {
             ServerOp::Pong => {
                 debug!("received PONG");
                 self.pongs_received += 1;
-                // A drained subscription has had every message the server sent before its PING
-                while let Some(&(sid, ping)) = self.drain_pings.front() {
-                    if ping > self.pongs_received {
-                        break;
-                    }
-                    self.drain_pings.pop_front();
-                    self.subscriptions.remove(&sid);
-                }
+                self.settle_drains(self.pongs_received);
             }
             ServerOp::Error(error) => {
                 debug!("received ERROR: {:?}", error);
@@ -1016,14 +1013,17 @@ impl ConnectionHandler {
 
     /// Reports each slow subscription once, in the order they fell behind, while the event
     /// channel keeps `RESERVED_EVENTS` slots for every other event.
+    ///
+    /// Reports left waiting for channel slots go out on the connection's next read or ping.
     fn report_slow_consumers(&mut self) {
         while self.connector.events_tx.capacity() > RESERVED_EVENTS {
             let Some(sid) = self.slow_consumers.pop_front() else {
                 return;
             };
-            if let Some(subscription) = self.subscriptions.get_mut(&sid) {
-                subscription.slow = false;
-            }
+            let Some(subscription) = self.subscriptions.get_mut(&sid) else {
+                continue;
+            };
+            subscription.slow = false;
             self.connector
                 .events_tx
                 .try_send(Event::SlowConsumer(sid))
@@ -1038,6 +1038,23 @@ impl ConnectionHandler {
         self.pings_sent
     }
 
+    /// Returns how many PINGs the server has not answered yet.
+    fn pending_pings(&self) -> u64 {
+        self.pings_sent.saturating_sub(self.pongs_received)
+    }
+
+    /// Removes every draining subscription whose PING is within the first `answered` PINGs,
+    /// as the server has sent all its messages.
+    fn settle_drains(&mut self, answered: u64) {
+        while let Some(&(sid, ping)) = self.drain_pings.front() {
+            if ping > answered {
+                break;
+            }
+            self.drain_pings.pop_front();
+            self.subscriptions.remove(&sid);
+        }
+    }
+
     /// Returns `true` once the server answered the client drain's PING and every write was flushed.
     fn is_drained(&self) -> bool {
         self.draining
@@ -1047,11 +1064,9 @@ impl ConnectionHandler {
 
     async fn handle_disconnect(&mut self) -> Result<(), ConnectError> {
         // The server forgot every subscription, so each one draining is drained
+        self.settle_drains(u64::MAX);
         self.pings_sent = 0;
         self.pongs_received = 0;
-        for (sid, _) in self.drain_pings.drain(..) {
-            self.subscriptions.remove(&sid);
-        }
         self.connector.events_tx.try_send(Event::Disconnected).ok();
         self.connector.state_tx.send(State::Disconnected).ok();
 
@@ -1113,7 +1128,7 @@ pub async fn connect_with_options<A: ToServerAddrs>(
 ) -> Result<Client, ConnectError> {
     let ping_period = options.ping_interval;
 
-    let (events_tx, mut events_rx) = mpsc::channel(128);
+    let (events_tx, mut events_rx) = mpsc::channel(EVENT_CAPACITY);
     let (state_tx, state_rx) = tokio::sync::watch::channel(State::Pending);
     // We're setting it to the default server payload size.
     let max_payload = Arc::new(AtomicUsize::new(DEFAULT_SERVER_MAX_PAYLOAD));

@@ -29,9 +29,13 @@ use tokio::{
     time::timeout,
 };
 
-pub const INFO: &str = "INFO {\"server_id\":\"FAKE\",\"server_name\":\"fake\",\"version\":\"2.14.0\",\"proto\":1,\"headers\":true,\"max_payload\":1048576}\r\n";
 pub const WAIT: Duration = Duration::from_secs(10);
 pub const HELD: Duration = Duration::from_millis(200);
+
+/// The server's INFO, with `extra` fields appended to its JSON.
+pub fn info(extra: &str) -> String {
+    format!("INFO {{\"server_id\":\"FAKE\",\"server_name\":\"fake\",\"version\":\"2.14.0\",\"proto\":1,\"headers\":true,\"max_payload\":1048576{extra}}}\r\n")
+}
 
 /// One client operation the server read; a publish carries its payload length.
 #[derive(Debug, PartialEq)]
@@ -114,7 +118,7 @@ pub async fn server() -> (String, mpsc::UnboundedReceiver<Peer>) {
                 reader: BufReader::new(reader),
                 writer,
             };
-            peer.send(INFO).await;
+            peer.send(&info("")).await;
             assert_eq!(peer.until_ping().await, [Op::Other("CONNECT".into())]);
             peer.send("PONG\r\n").await;
             if peers.send(peer).is_err() {
@@ -151,14 +155,20 @@ pub async fn connect_reporting(url: &str) -> (Client, mpsc::UnboundedReceiver<Ev
     (client, heard)
 }
 
-/// Takes the next connection and answers its first keepalive PING.
-pub async fn accepted(peers: &mut mpsc::UnboundedReceiver<Peer>) -> Peer {
+/// Takes the next connection and reads its first keepalive PING without answering it.
+pub async fn keepalive(peers: &mut mpsc::UnboundedReceiver<Peer>) -> Peer {
     let mut peer = timeout(WAIT, peers.recv()).await.unwrap().unwrap();
     assert_eq!(
         peer.until_ping().await,
         [],
         "the keepalive PING comes first"
     );
+    peer
+}
+
+/// Takes the next connection and answers its first keepalive PING.
+pub async fn accepted(peers: &mut mpsc::UnboundedReceiver<Peer>) -> Peer {
+    let mut peer = keepalive(peers).await;
     peer.send("PONG\r\n").await;
     peer
 }

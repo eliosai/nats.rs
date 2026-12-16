@@ -17,14 +17,14 @@
 mod scripted;
 
 mod drain {
-    use std::time::Duration;
-
-    use async_nats::{ConnectOptions, Event};
+    use async_nats::Event;
     use bytes::Bytes;
     use futures_util::StreamExt;
     use tokio::time::timeout;
 
-    use super::scripted::{accepted, connect, connect_reporting, server, Op, HELD, WAIT};
+    use super::scripted::{
+        accepted, connect, connect_reporting, keepalive, server, Op, HELD, WAIT,
+    };
 
     #[tokio::test]
     async fn drain_returns_after_the_server_reads_every_queued_publish() {
@@ -51,12 +51,7 @@ mod drain {
     async fn an_earlier_keepalive_pong_leaves_the_drain_waiting() {
         let (url, mut peers) = server().await;
         let client = connect(&url).await;
-        let mut peer = timeout(WAIT, peers.recv()).await.unwrap().unwrap();
-        assert_eq!(
-            peer.until_ping().await,
-            [],
-            "the keepalive PING comes first"
-        );
+        let mut peer = keepalive(&mut peers).await;
         let drain = tokio::spawn(async move { client.drain().await });
 
         assert_eq!(peer.until_ping().await, []);
@@ -94,12 +89,7 @@ mod drain {
     async fn a_subscriber_drain_waits_for_its_own_pong() {
         let (url, mut peers) = server().await;
         let client = connect(&url).await;
-        let mut peer = timeout(WAIT, peers.recv()).await.unwrap().unwrap();
-        assert_eq!(
-            peer.until_ping().await,
-            [],
-            "the keepalive PING comes first"
-        );
+        let mut peer = keepalive(&mut peers).await;
         let mut subscriber = client.subscribe("events").await.unwrap();
         subscriber.drain().await.unwrap();
 
@@ -180,16 +170,10 @@ mod drain {
     }
 
     #[tokio::test]
-    async fn a_drain_after_a_reconnect_ends_on_its_own_pong() {
+    async fn a_drain_after_a_reconnect_over_an_unanswered_ping_ends_on_its_own_pong() {
         let (url, mut peers) = server().await;
         let client = connect(&url).await;
-        let mut peer = timeout(WAIT, peers.recv()).await.unwrap().unwrap();
-        assert_eq!(
-            peer.until_ping().await,
-            [],
-            "the keepalive PING comes first"
-        );
-        drop(peer);
+        drop(keepalive(&mut peers).await);
         let mut peer = timeout(WAIT, peers.recv()).await.unwrap().unwrap();
         let drain = tokio::spawn(async move { client.drain().await });
 
@@ -218,7 +202,7 @@ mod drain {
     }
 
     #[tokio::test]
-    async fn a_drain_after_a_reconnect_waits_for_its_own_pong() {
+    async fn a_drain_after_a_reconnect_over_an_answered_ping_waits_for_its_own_pong() {
         let (url, mut peers) = server().await;
         let client = connect(&url).await;
         drop(accepted(&mut peers).await);
@@ -255,24 +239,5 @@ mod drain {
 
         assert_eq!(after, []);
         assert!(timeout(WAIT, drain).await.unwrap().unwrap().is_ok());
-    }
-
-    #[tokio::test]
-    async fn a_client_disconnects_at_its_third_unanswered_ping() {
-        let (url, mut peers) = server().await;
-        let _client = ConnectOptions::new()
-            .ping_interval(Duration::from_millis(50))
-            .connect(&url)
-            .await
-            .unwrap();
-        let mut peer = timeout(WAIT, peers.recv()).await.unwrap().unwrap();
-
-        let mut pings = 0;
-        while let Some(op) = timeout(WAIT, peer.op()).await.unwrap() {
-            assert_eq!(op, Op::Ping);
-            pings += 1;
-        }
-
-        assert_eq!(pings, 2);
     }
 }

@@ -28,10 +28,9 @@ mod events {
         time::timeout,
     };
 
-    use super::scripted::{accepted, options, server, Op, Peer, HELD, WAIT};
+    use super::scripted::{accepted, info, options, server, Op, Peer, HELD, WAIT};
 
     const SUBSCRIPTIONS: u64 = 200;
-    const LAME_DUCK: &str = "INFO {\"server_id\":\"FAKE\",\"server_name\":\"fake\",\"version\":\"2.14.0\",\"proto\":1,\"headers\":true,\"max_payload\":1048576,\"ldm\":true}\r\n";
 
     /// Connects with one-message subscriptions and a callback that holds each slow consumer
     /// report until `released` turns true, or for a millisecond once it has.
@@ -103,7 +102,7 @@ mod events {
 
         flood(&mut peer, SUBSCRIPTIONS, 2).await;
         tokio::time::sleep(HELD).await;
-        peer.send(LAME_DUCK).await;
+        peer.send(&info(",\"ldm\":true")).await;
         drop(peer);
         let _peer = timeout(WAIT, peers.recv()).await.unwrap().unwrap();
         release.send_replace(true);
