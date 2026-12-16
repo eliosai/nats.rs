@@ -56,7 +56,14 @@ mod ping {
         first.drain().await.unwrap();
         second.drain().await.unwrap();
 
-        assert_eq!(peer.until_ping().await.len(), 3);
+        assert_eq!(
+            peer.until_ping().await,
+            [
+                Op::Sub("1".into()),
+                Op::Sub("2".into()),
+                Op::Unsub("1".into())
+            ]
+        );
         assert_eq!(peer.until_ping().await, [Op::Unsub("2".into())]);
         assert_eq!(timeout(WAIT, peer.op()).await.unwrap(), Some(Op::Ping));
     }

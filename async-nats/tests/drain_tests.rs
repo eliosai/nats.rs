@@ -257,9 +257,52 @@ mod drain {
 
         assert_eq!(peer.until_ping().await, []);
         client.force_reconnect().await.unwrap();
-        tokio::time::sleep(HELD).await;
+        assert!(
+            timeout(HELD, peers.recv()).await.is_err(),
+            "the client reconnected"
+        );
         peer.send("PONG\r\n").await;
 
         assert!(timeout(WAIT, drain).await.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_requested_just_before_the_drain_yields_to_it() {
+        let (url, mut peers) = server().await;
+        let client = connect(&url).await;
+        let mut peer = accepted(&mut peers).await;
+        let both =
+            tokio::spawn(async move { tokio::join!(client.force_reconnect(), client.drain()) });
+
+        assert_eq!(peer.until_ping().await, []);
+        peer.send("PONG\r\n").await;
+
+        let (reconnect, drain) = timeout(WAIT, both).await.unwrap().unwrap();
+        assert!(reconnect.is_ok() && drain.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_connection_lost_before_the_drain_ran_fails_the_drain() {
+        let (url, mut peers) = server().await;
+        let client = connect(&url).await;
+        drop(accepted(&mut peers).await);
+
+        assert!(timeout(WAIT, client.drain()).await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_drain_while_the_client_is_disconnected_fails_at_once() {
+        let (url, mut peers) = server().await;
+        let (client, mut events) = connect_reporting(&url).await;
+        let peer = accepted(&mut peers).await;
+        drop(peers);
+        drop(peer);
+        let mut disconnects = 0;
+        while disconnects < 2 {
+            let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
+            disconnects += usize::from(event == Event::Disconnected);
+        }
+
+        assert!(timeout(HELD, client.drain()).await.unwrap().is_err());
     }
 }

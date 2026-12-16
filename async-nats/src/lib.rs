@@ -587,10 +587,6 @@ impl ConnectionHandler {
                         Poll::Ready(Ok(Some(server_op))) => {
                             self.handler.handle_server_op(server_op);
                         }
-                        // A drain the server answered before it closed has finished
-                        Poll::Ready(_) if self.handler.is_drained() => {
-                            return Poll::Ready(ExitReason::Closed)
-                        }
                         Poll::Ready(Ok(None)) => {
                             return Poll::Ready(ExitReason::Disconnected(None))
                         }
@@ -697,12 +693,12 @@ impl ConnectionHandler {
                 recv_buf: &mut recv_buf,
             };
             let reason = match process.await {
-                ExitReason::Disconnected(_) | ExitReason::ReconnectRequested
-                    if self.draining.is_some() =>
-                {
-                    // The drain fails: its observers drop unanswered
-                    debug!("disconnected while draining");
-                    self.drain_observers.clear();
+                // A drain the server answered has finished, any other fails
+                ExitReason::Disconnected(_) if self.draining.is_some() => {
+                    if !self.is_drained() {
+                        debug!("disconnected while draining");
+                        self.drain_observers.clear();
+                    }
                     ExitReason::Closed
                 }
                 reason => reason,
@@ -927,6 +923,7 @@ impl ConnectionHandler {
                         .enqueue_write_op(&ClientOp::Unsubscribe { sid, max: None });
                 }
                 self.draining = Some(self.ping());
+                self.should_reconnect = false;
                 self.drain_observers.push(observer);
             }
             Command::Subscribe {

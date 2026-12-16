@@ -29,6 +29,7 @@ use futures_util::{Sink, SinkExt as _, StreamExt};
 use portable_atomic::AtomicU64;
 use regex::Regex;
 use std::fmt::Display;
+use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -1114,8 +1115,9 @@ impl Client {
     /// messages, then closes the connection. Once completed, any streams associated with the
     /// connection and its [Clients](crate::Client) will be closed, and further [crate::Client] commands will fail.
     ///
-    /// It returns once the server answered a PING sent after every earlier command, and fails
-    /// when the connection drops before that.
+    /// It returns once the server answered a PING sent after every earlier command. It fails at
+    /// once when the client is not connected, and when the connection drops or reconnects before
+    /// that answer.
     ///
     /// # Examples
     ///
@@ -1139,9 +1141,20 @@ impl Client {
     /// # }
     /// ```
     pub async fn drain(&self) -> Result<(), DrainError> {
+        let mut state = self.state.clone();
+        let connected = *state.borrow_and_update() == State::Connected;
         let (observer, drained) = oneshot::channel();
         self.sender.send(Command::DrainClient { observer }).await?;
-        drained.await.map_err(|err| DrainError(Box::new(err)))
+        let lost = || DrainError(Box::new(io::Error::from(io::ErrorKind::NotConnected)));
+        if !connected {
+            return Err(lost());
+        }
+        // A connection that changed state since the drain began lost what it was sending
+        tokio::select! {
+            biased;
+            drained = drained => drained.map_err(|err| DrainError(Box::new(err))),
+            _ = state.changed() => Err(lost()),
+        }
     }
 
     /// Returns the current state of the connection.
