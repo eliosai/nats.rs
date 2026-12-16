@@ -1114,6 +1114,9 @@ impl Client {
     /// messages, then closes the connection. Once completed, any streams associated with the
     /// connection and its [Clients](crate::Client) will be closed, and further [crate::Client] commands will fail.
     ///
+    /// It returns once the server answered a PING sent after every earlier command, and fails
+    /// when the connection drops before that.
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -1136,11 +1139,9 @@ impl Client {
     /// # }
     /// ```
     pub async fn drain(&self) -> Result<(), DrainError> {
-        // Drain all subscriptions
-        self.sender.send(Command::Drain { sid: None }).await?;
-
-        // Remaining process is handled on the handler-side
-        Ok(())
+        let (observer, drained) = oneshot::channel();
+        self.sender.send(Command::DrainClient { observer }).await?;
+        drained.await.map_err(|err| DrainError(Box::new(err)))
     }
 
     /// Returns the current state of the connection.
