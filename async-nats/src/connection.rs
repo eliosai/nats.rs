@@ -42,7 +42,7 @@ use crate::{ClientOp, ServerError, ServerOp, Statistics};
 
 /// Soft limit for the amount of bytes in [`Connection::write_buf`]
 /// and [`Connection::flattened_writes`].
-const SOFT_WRITE_BUF_LIMIT: usize = 65535;
+const SOFT_WRITE_BUF_LIMIT: usize = 512 * 1024;
 /// How big a single buffer must be before it's written separately
 /// instead of being flattened.
 const WRITE_FLATTEN_THRESHOLD: usize = 4096;
