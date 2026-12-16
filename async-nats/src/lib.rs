@@ -234,6 +234,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LANG: &str = "rust";
 const MAX_PENDING_PINGS: u64 = 2;
 const MULTIPLEXER_SID: u64 = 0;
+/// Event channel slots a slow consumer report leaves free for every other event.
+const RESERVED_EVENTS: usize = 64;
 pub(crate) const DEFAULT_SERVER_MAX_PAYLOAD: usize = 1024 * 1024;
 
 /// A re-export of the `rustls` crate used in this crate,
@@ -456,6 +458,8 @@ struct Subscription {
     queue_group: Option<String>,
     delivered: u64,
     max: Option<u64>,
+    /// Whether the subscription waits in `slow_consumers` to be reported.
+    slow: bool,
 }
 
 #[derive(Debug)]
@@ -480,6 +484,7 @@ pub(crate) struct ConnectionHandler {
     draining: Option<u64>,
     drain_observers: Vec<oneshot::Sender<()>>,
     drain_pings: VecDeque<(u64, u64)>,
+    slow_consumers: VecDeque<u64>,
 }
 
 impl ConnectionHandler {
@@ -506,6 +511,7 @@ impl ConnectionHandler {
             draining: None,
             drain_observers: Vec::new(),
             drain_pings: VecDeque::new(),
+            slow_consumers: VecDeque::new(),
         }
     }
 
@@ -586,6 +592,8 @@ impl ConnectionHandler {
                         }
                     }
                 }
+
+                self.handler.report_slow_consumers();
 
                 // WARNING: after the following loop `handle_command`,
                 // or other functions which call `enqueue_write_op`,
@@ -791,10 +799,9 @@ impl ConnectionHandler {
                         }
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             debug!("slow consumer detected for subscription {}", sid);
-                            self.connector
-                                .events_tx
-                                .try_send(Event::SlowConsumer(sid))
-                                .ok();
+                            if !mem::replace(&mut subscription.slow, true) {
+                                self.slow_consumers.push_back(sid);
+                            }
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
                             debug!("subscription {} channel closed", sid);
@@ -923,6 +930,7 @@ impl ConnectionHandler {
                     sender,
                     delivered: 0,
                     max: None,
+                    slow: false,
                     subject: subject.to_owned(),
                     queue_group: queue_group.to_owned(),
                 };
@@ -1003,6 +1011,23 @@ impl ConnectionHandler {
             Command::ServerPool { result } => {
                 let _ = result.send(self.connector.server_pool());
             }
+        }
+    }
+
+    /// Reports each slow subscription once, in the order they fell behind, while the event
+    /// channel keeps `RESERVED_EVENTS` slots for every other event.
+    fn report_slow_consumers(&mut self) {
+        while self.connector.events_tx.capacity() > RESERVED_EVENTS {
+            let Some(sid) = self.slow_consumers.pop_front() else {
+                return;
+            };
+            if let Some(subscription) = self.subscriptions.get_mut(&sid) {
+                subscription.slow = false;
+            }
+            self.connector
+                .events_tx
+                .try_send(Event::SlowConsumer(sid))
+                .ok();
         }
     }
 
@@ -1151,7 +1176,10 @@ pub async fn connect_with_options<A: ToServerAddrs>(
 
     task::spawn(async move {
         while let Some(event) = events_rx.recv().await {
-            tracing::info!("event: {}", event);
+            match event {
+                Event::SlowConsumer(_) => debug!("event: {}", event),
+                _ => tracing::info!("event: {}", event),
+            }
             if let Some(event_callback) = &options.event_callback {
                 event_callback.call(event).await;
             }
