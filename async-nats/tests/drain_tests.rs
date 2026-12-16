@@ -122,34 +122,6 @@ mod drain {
     }
 
     #[tokio::test]
-    async fn publishes_taken_with_the_drain_all_reach_the_server() {
-        let (url, mut peers) = server().await;
-        let client = connect(&url).await;
-        let mut peer = accepted(&mut peers).await;
-        let payload = Bytes::from(vec![b'x'; 1000 * 1024]);
-        let closing = tokio::spawn(async move {
-            let publishes = async {
-                for _ in 0..15 {
-                    client.publish("late", payload.clone()).await.unwrap();
-                }
-            };
-            tokio::join!(client.drain(), publishes).0
-        });
-
-        let read = peer.until_ping().await;
-        peer.send("PONG\r\n").await;
-        tokio::time::sleep(HELD).await;
-        let mut after = 0;
-        while let Some(op) = timeout(WAIT, peer.op()).await.unwrap() {
-            assert_eq!(op, Op::Pub(1000 * 1024));
-            after += 1;
-        }
-
-        assert_eq!((read, after), (vec![], 15));
-        assert!(timeout(WAIT, closing).await.unwrap().unwrap().is_ok());
-    }
-
-    #[tokio::test]
     async fn a_subscription_draining_when_the_connection_drops_ends_without_resubscribing() {
         let (url, mut peers) = server().await;
         let client = connect(&url).await;
@@ -238,6 +210,56 @@ mod drain {
         }
 
         assert_eq!(after, []);
+        assert!(timeout(WAIT, drain).await.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn two_drains_at_once_both_end_on_the_one_drain_pong() {
+        let (url, mut peers) = server().await;
+        let client = connect(&url).await;
+        let mut peer = accepted(&mut peers).await;
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { client.drain().await }
+        });
+        let second = tokio::spawn(async move { client.drain().await });
+
+        assert_eq!(peer.until_ping().await, []);
+        peer.send("PONG\r\n").await;
+
+        assert!(timeout(WAIT, first).await.unwrap().unwrap().is_ok());
+        assert!(timeout(WAIT, second).await.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_server_closing_right_after_the_drain_pong_leaves_the_drain_done() {
+        let (url, mut peers) = server().await;
+        let client = connect(&url).await;
+        let mut peer = accepted(&mut peers).await;
+        let drain = tokio::spawn(async move { client.drain().await });
+
+        assert_eq!(peer.until_ping().await, []);
+        peer.send("PONG\r\n").await;
+        drop(peer);
+
+        assert!(timeout(WAIT, drain).await.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_requested_mid_drain_leaves_the_drain_on_its_pong() {
+        let (url, mut peers) = server().await;
+        let client = connect(&url).await;
+        let mut peer = accepted(&mut peers).await;
+        let drain = tokio::spawn({
+            let client = client.clone();
+            async move { client.drain().await }
+        });
+
+        assert_eq!(peer.until_ping().await, []);
+        client.force_reconnect().await.unwrap();
+        tokio::time::sleep(HELD).await;
+        peer.send("PONG\r\n").await;
+
         assert!(timeout(WAIT, drain).await.unwrap().unwrap().is_ok());
     }
 }

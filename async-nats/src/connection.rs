@@ -118,11 +118,6 @@ impl Connection {
         self.write_buf_len >= SOFT_WRITE_BUF_LIMIT
     }
 
-    /// Returns `true` once every buffered write went out and was flushed.
-    pub(crate) fn is_flushed(&self) -> bool {
-        !self.can_flush && self.write_buf.is_empty() && self.flattened_writes.is_empty()
-    }
-
     /// Returns `true` if [`Self::poll_flush`] should be polled.
     pub(crate) fn should_flush(&self) -> ShouldFlush {
         match (

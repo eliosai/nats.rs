@@ -21,7 +21,7 @@ mod ping {
     use async_nats::ConnectOptions;
     use tokio::time::timeout;
 
-    use super::scripted::{server, Op, WAIT};
+    use super::scripted::{accepted, server, Op, WAIT};
 
     #[tokio::test]
     async fn a_client_disconnects_at_its_third_unanswered_ping() {
@@ -40,5 +40,24 @@ mod ping {
         }
 
         assert_eq!(pings, 2);
+    }
+
+    #[tokio::test]
+    async fn unanswered_drain_pings_leave_the_keepalive_running() {
+        let (url, mut peers) = server().await;
+        let client = ConnectOptions::new()
+            .ping_interval(Duration::from_millis(300))
+            .connect(&url)
+            .await
+            .unwrap();
+        let mut peer = accepted(&mut peers).await;
+        let mut first = client.subscribe("first").await.unwrap();
+        let mut second = client.subscribe("second").await.unwrap();
+        first.drain().await.unwrap();
+        second.drain().await.unwrap();
+
+        assert_eq!(peer.until_ping().await.len(), 3);
+        assert_eq!(peer.until_ping().await, [Op::Unsub("2".into())]);
+        assert_eq!(timeout(WAIT, peer.op()).await.unwrap(), Some(Op::Ping));
     }
 }
