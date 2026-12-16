@@ -865,15 +865,16 @@ mod client {
         client.publish("data", "data".into()).await.unwrap();
         client.publish("data", "data".into()).await.unwrap();
         client.flush().await.unwrap();
-        client.publish("data", "data".into()).await.unwrap();
-        client.flush().await.unwrap();
-
-        tokio::time::sleep(Duration::from_secs(1)).await;
 
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
             .unwrap();
+
+        // A subscription that drops again after its report is reported again
+        client.publish("data", "data".into()).await.unwrap();
+        client.flush().await.unwrap();
+
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
