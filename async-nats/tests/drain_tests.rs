@@ -17,13 +17,13 @@
 mod scripted;
 
 mod drain {
-    use async_nats::Event;
+    use async_nats::{Client, ConnectOptions, Event};
     use bytes::Bytes;
     use futures_util::StreamExt;
     use tokio::time::timeout;
 
     use super::scripted::{
-        accepted, connect, connect_reporting, keepalive, server, Op, HELD, WAIT,
+        accepted, connect, connect_reporting, keepalive, options, server, Op, HELD, WAIT,
     };
 
     #[tokio::test]
@@ -158,7 +158,7 @@ mod drain {
     #[tokio::test]
     async fn a_connection_lost_mid_drain_reports_the_client_closed() {
         let (url, mut peers) = server().await;
-        let (client, mut events) = connect_reporting(&url).await;
+        let (client, mut events) = connect_reporting(options(), &url).await;
         let mut peer = accepted(&mut peers).await;
         let drain = tokio::spawn(async move { client.drain().await });
 
@@ -278,7 +278,7 @@ mod drain {
         peer.send("PONG\r\n").await;
 
         let (reconnect, drain) = timeout(WAIT, both).await.unwrap().unwrap();
-        assert!(reconnect.is_ok() && drain.is_ok());
+        assert_eq!((reconnect.is_ok(), drain.is_ok()), (true, true));
     }
 
     #[tokio::test]
@@ -290,17 +290,33 @@ mod drain {
         assert!(timeout(WAIT, client.drain()).await.unwrap().is_err());
     }
 
-    #[tokio::test]
-    async fn a_drain_while_the_client_is_disconnected_fails_at_once() {
+    /// Connects with `options`, then loses the connection and the one reconnect the server
+    /// accepts after it stops handing peers over, leaving the client disconnected.
+    async fn stranded(options: ConnectOptions) -> Client {
         let (url, mut peers) = server().await;
-        let (client, mut events) = connect_reporting(&url).await;
-        let peer = accepted(&mut peers).await;
+        let (client, mut events) = connect_reporting(options, &url).await;
+        drop(timeout(WAIT, peers.recv()).await.unwrap());
         drop(peers);
-        drop(peer);
         let mut disconnects = 0;
         while disconnects < 2 {
             let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
             disconnects += usize::from(event == Event::Disconnected);
+        }
+        client
+    }
+
+    #[tokio::test]
+    async fn a_drain_while_the_client_is_disconnected_fails_at_once() {
+        let client = stranded(options()).await;
+
+        assert!(timeout(HELD, client.drain()).await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_drain_while_the_client_is_disconnected_fails_at_once_behind_a_full_queue() {
+        let client = stranded(options().client_capacity(4)).await;
+        for _ in 0..4 {
+            client.publish("queued", "waiting".into()).await.unwrap();
         }
 
         assert!(timeout(HELD, client.drain()).await.unwrap().is_err());

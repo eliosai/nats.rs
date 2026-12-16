@@ -139,10 +139,13 @@ pub async fn connect(url: &str) -> Client {
     options().connect(url).await.unwrap()
 }
 
-/// Connects, sending each connection event to the returned receiver.
-pub async fn connect_reporting(url: &str) -> (Client, mpsc::UnboundedReceiver<Event>) {
+/// Connects with `options`, sending each connection event to the returned receiver.
+pub async fn connect_reporting(
+    options: ConnectOptions,
+    url: &str,
+) -> (Client, mpsc::UnboundedReceiver<Event>) {
     let (events, heard) = mpsc::unbounded_channel();
-    let client = options()
+    let client = options
         .event_callback(move |event| {
             let events = events.clone();
             async move {

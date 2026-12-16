@@ -1117,7 +1117,8 @@ impl Client {
     ///
     /// It returns once the server answered a PING sent after every earlier command. It fails at
     /// once when the client is not connected, and when the connection drops or reconnects before
-    /// that answer.
+    /// that answer. A drain that failed that way still runs once the connection returns, unless
+    /// the command queue was full when the client was not connected.
     ///
     /// # Examples
     ///
@@ -1144,15 +1145,21 @@ impl Client {
         let mut state = self.state.clone();
         let connected = *state.borrow_and_update() == State::Connected;
         let (observer, drained) = oneshot::channel();
-        self.sender.send(Command::DrainClient { observer }).await?;
+        let command = Command::DrainClient { observer };
         let lost = || DrainError(Box::new(io::Error::from(io::ErrorKind::NotConnected)));
         if !connected {
+            // A full queue waits on the reconnect, so the drain is queued only where it fits
+            let _queued = self.sender.try_send(command);
             return Err(lost());
         }
+        let drain = async {
+            self.sender.send(command).await?;
+            drained.await.map_err(|_| lost())
+        };
         // A connection that changed state since the drain began lost what it was sending
         tokio::select! {
             biased;
-            drained = drained => drained.map_err(|err| DrainError(Box::new(err))),
+            result = drain => result,
             _ = state.changed() => Err(lost()),
         }
     }
