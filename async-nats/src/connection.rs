@@ -1234,14 +1234,30 @@ pub(crate) fn encode_publish(
     respond: Option<&Subject>,
     headers: Option<&HeaderMap>,
 ) {
+    encode_publish_slices(buf, subject, &[payload], payload.len(), respond, headers);
+}
+
+/// Encodes one publish operation whose payload is split across `parts` without
+/// concatenating them into an intermediate buffer.
+pub(crate) fn encode_publish_slices(
+    buf: &mut BytesMut,
+    subject: &Subject,
+    parts: &[&[u8]],
+    payload_len: usize,
+    respond: Option<&Subject>,
+    headers: Option<&HeaderMap>,
+) {
     encode_head(
         buf,
         subject,
-        payload.len(),
+        payload_len,
         respond.map(ReplyTarget::Subject),
         headers,
     );
-    buf.extend_from_slice(payload);
+    buf.reserve(payload_len + 2);
+    for part in parts {
+        buf.extend_from_slice(part);
+    }
     buf.extend_from_slice(b"\r\n");
 }
 
@@ -2345,5 +2361,33 @@ mod write_op {
         reader.read_line(&mut buffer).await.unwrap();
         reader.read_line(&mut buffer).await.unwrap();
         assert_eq!(buffer, "PUB SVC.CALL _INBOX.abc.1a2b 2\r\nhi\r\n");
+    }
+
+    #[test]
+    fn encode_publish_slices_matches_encode_publish() {
+        let subject = Subject::from("STREAM.DATA");
+        let reply = Subject::from("_INBOX.r");
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Part", "1");
+
+        let mut single = BytesMut::new();
+        encode_publish(
+            &mut single,
+            &subject,
+            b"hello world!",
+            Some(&reply),
+            Some(&headers),
+        );
+
+        let mut sliced = BytesMut::new();
+        super::encode_publish_slices(
+            &mut sliced,
+            &subject,
+            &[b"hello ", b"world", b"!"],
+            12,
+            Some(&reply),
+            Some(&headers),
+        );
+        assert_eq!(single, sliced);
     }
 }

@@ -681,24 +681,54 @@ fn backoff(attempt: u32, _: &impl std::error::Error) -> Duration {
     }
 }
 
-/// Polls the missed idle heartbeat timer, arming it for `2 * idle_heartbeat` on first use.
-///
-/// Call only once the subscription is drained: buffered messages prove the consumer is alive,
-/// even if the application polled them after the deadline.
-fn poll_missed_heartbeat(
-    timer: &mut Option<Pin<Box<tokio::time::Sleep>>>,
-    idle_heartbeat: Duration,
-    cx: &mut task::Context<'_>,
-) -> bool {
-    if idle_heartbeat.is_zero() {
-        return false;
+/// Reusable missed idle heartbeat timer that resets in place instead of reallocating a
+/// boxed `Sleep` on every message burst.
+#[derive(Default)]
+struct HeartbeatTimer {
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    armed: bool,
+}
+
+impl HeartbeatTimer {
+    #[inline]
+    fn disarm(&mut self) {
+        self.armed = false;
     }
-    let missed = timer
-        .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle_heartbeat.saturating_mul(2))))
-        .poll_unpin(cx)
-        .is_ready();
-    if missed {
-        *timer = None;
+
+    /// Polls the missed idle heartbeat timer, arming or resetting it for `2 * idle_heartbeat`
+    /// when not currently armed.
+    ///
+    /// Call only once the subscription is drained: buffered messages prove the consumer is alive,
+    /// even if the application polled them after the deadline.
+    fn poll_missed(&mut self, idle_heartbeat: Duration, cx: &mut task::Context<'_>) -> bool {
+        if idle_heartbeat.is_zero() {
+            return false;
+        }
+        let sleep = if !self.armed {
+            let Some(deadline) =
+                tokio::time::Instant::now().checked_add(idle_heartbeat.saturating_mul(2))
+            else {
+                return false;
+            };
+            self.armed = true;
+            match self.sleep.as_mut() {
+                Some(sleep) => {
+                    sleep.as_mut().reset(deadline);
+                    sleep
+                }
+                None => self
+                    .sleep
+                    .insert(Box::pin(tokio::time::sleep_until(deadline))),
+            }
+        } else {
+            self.sleep.get_or_insert_with(|| {
+                Box::pin(tokio::time::sleep(idle_heartbeat.saturating_mul(2)))
+            })
+        };
+        let missed = sleep.poll_unpin(cx).is_ready();
+        if missed {
+            self.armed = false;
+        }
+        missed
     }
-    missed
 }

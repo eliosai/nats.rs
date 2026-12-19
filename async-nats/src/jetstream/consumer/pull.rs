@@ -41,8 +41,8 @@ use crate::subject::Subject;
 use super::PriorityPolicy;
 
 use super::{
-    backoff, poll_missed_heartbeat, AckPolicy, Consumer, DeliverPolicy, FromConsumer,
-    IntoConsumerConfig, ReplayPolicy, StreamError, StreamErrorKind,
+    backoff, AckPolicy, Consumer, DeliverPolicy, FromConsumer, HeartbeatTimer, IntoConsumerConfig,
+    ReplayPolicy, StreamError, StreamErrorKind,
 };
 use jetstream::consumer;
 
@@ -146,14 +146,16 @@ impl Consumer<Config> {
         debug!("sending batch");
         let subject = format!(
             "{}.CONSUMER.MSG.NEXT.{}.{}",
-            self.context.prefix, self.info.stream_name, self.info.name
+            self.context.prefix(),
+            self.info.stream_name,
+            self.info.name
         );
 
         let payload = serde_json::to_vec(&batch.into())
             .map_err(|err| BatchRequestError::with_source(BatchRequestErrorKind::Serialize, err))?;
 
         self.context
-            .client
+            .client_ref()
             .publish_with_reply(subject, inbox, payload.into())
             .await
             .map_err(|err| BatchRequestError::with_source(BatchRequestErrorKind::Publish, err))?;
@@ -309,7 +311,9 @@ impl Consumer<Config> {
         let context = self.context.clone();
         let subject = format!(
             "{}.CONSUMER.MSG.NEXT.{}.{}",
-            self.context.prefix, self.info.stream_name, self.info.name
+            self.context.prefix(),
+            self.info.stream_name,
+            self.info.name
         );
 
         let request = serde_json::to_vec(&BatchConfig {
@@ -344,8 +348,12 @@ impl Batch {
         if consumer.config.priority_policy == PriorityPolicy::PinnedClient {
             return Err(BatchError::new(BatchErrorKind::PinnedClient));
         }
-        let inbox = Subject::from(consumer.context.client.new_inbox());
-        let subscription = consumer.context.client.subscribe(inbox.clone()).await?;
+        let inbox = Subject::from(consumer.context.client_ref().new_inbox());
+        let subscription = consumer
+            .context
+            .client_ref()
+            .subscribe(inbox.clone())
+            .await?;
         consumer.request_batch(batch.clone(), inbox.clone()).await?;
 
         let sleep = batch.expires.map(|expires| {
@@ -393,46 +401,50 @@ impl futures_util::Stream for Batch {
                 Poll::Pending => (),
             }
         }
-        match self.subscriber.receiver.poll_recv(cx) {
-            Poll::Ready(maybe_message) => match maybe_message {
-                Some(message) => match message.status.unwrap_or(StatusCode::OK) {
-                    StatusCode::TIMEOUT => {
-                        debug!("received timeout. Iterator done");
-                        self.terminated = true;
-                        Poll::Ready(None)
-                    }
-                    StatusCode::IDLE_HEARTBEAT => {
-                        debug!("received heartbeat");
-                        Poll::Pending
-                    }
-                    // If this is fetch variant, terminate on no more messages.
-                    // We do not need to check if this is a fetch, not batch,
-                    // as only fetch will send back `NO_MESSAGES` status.
-                    StatusCode::NOT_FOUND => {
-                        debug!("received `NO_MESSAGES`. Iterator done");
-                        self.terminated = true;
-                        Poll::Ready(None)
-                    }
-                    StatusCode::OK => {
-                        debug!("received message");
-                        self.pending_messages -= 1;
-                        Poll::Ready(Some(Ok(jetstream::Message {
-                            context: self.context.clone(),
-                            message,
-                        })))
-                    }
-                    status => {
-                        debug!("received error");
-                        self.terminated = true;
-                        Poll::Ready(Some(Err(Box::new(std::io::Error::other(format!(
-                            "error while processing messages from the stream: {}, {:?}",
-                            status, message.description
-                        ))))))
-                    }
+        loop {
+            match self.subscriber.receiver.poll_recv(cx) {
+                Poll::Ready(maybe_message) => match maybe_message {
+                    Some(message) => match message.status.unwrap_or(StatusCode::OK) {
+                        StatusCode::TIMEOUT => {
+                            debug!("received timeout. Iterator done");
+                            self.terminated = true;
+                            return Poll::Ready(None);
+                        }
+                        StatusCode::IDLE_HEARTBEAT => {
+                            debug!("received heartbeat");
+                            continue;
+                        }
+                        // If this is fetch variant, terminate on no more messages.
+                        // We do not need to check if this is a fetch, not batch,
+                        // as only fetch will send back `NO_MESSAGES` status.
+                        StatusCode::NOT_FOUND => {
+                            debug!("received `NO_MESSAGES`. Iterator done");
+                            self.terminated = true;
+                            return Poll::Ready(None);
+                        }
+                        StatusCode::OK => {
+                            debug!("received message");
+                            self.pending_messages -= 1;
+                            return Poll::Ready(Some(Ok(jetstream::Message {
+                                context: self.context.clone(),
+                                message,
+                            })));
+                        }
+                        status => {
+                            debug!("received error");
+                            self.terminated = true;
+                            return Poll::Ready(Some(Err(Box::new(std::io::Error::other(
+                                format!(
+                                    "error while processing messages from the stream: {}, {:?}",
+                                    status, message.description
+                                ),
+                            )))));
+                        }
+                    },
+                    None => return Poll::Ready(None),
                 },
-                None => Poll::Ready(None),
-            },
-            std::task::Poll::Pending => std::task::Poll::Pending,
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
         }
     }
 }
@@ -460,15 +472,15 @@ impl futures_util::Stream for Sequence {
                 let pending_messages = self.pending_messages;
 
                 let next = self.next.insert(Box::pin(async move {
-                    let inbox = context.client.new_inbox();
+                    let inbox = context.client_ref().new_inbox();
                     let subscriber = context
-                        .client
+                        .client_ref()
                         .subscribe(inbox.clone())
                         .await
                         .map_err(|err| MessagesError::with_source(MessagesErrorKind::Pull, err))?;
 
                     context
-                        .client
+                        .client_ref()
                         .publish_with_reply(subject, inbox, request)
                         .await
                         .map_err(|err| MessagesError::with_source(MessagesErrorKind::Pull, err))?;
@@ -909,7 +921,7 @@ pub struct Stream {
     pending_request: bool,
     task_handle: JoinHandle<()>,
     terminated: bool,
-    heartbeat_timeout: Option<Pin<Box<tokio::time::Sleep>>>,
+    heartbeat_timeout: HeartbeatTimer,
     started: Option<tokio::sync::oneshot::Sender<()>>,
     /// Set only for [PriorityPolicy::PinnedClient] consumers, so a `Nats-Pin-Id` header stored
     /// in a message of any other consumer is never sent back. The channel holds `None` while the
@@ -935,17 +947,19 @@ impl Stream {
         batch_config: BatchConfig,
         consumer: &Consumer<Config>,
     ) -> Result<Stream, StreamError> {
-        let inbox = consumer.context.client.new_inbox();
+        let inbox = Subject::from(consumer.context.client_ref().new_inbox());
         let subscription = consumer
             .context
-            .client
+            .client_ref()
             .subscribe(inbox.clone())
             .await
             .map_err(|err| StreamError::with_source(StreamErrorKind::Other, err))?;
-        let subject = format!(
+        let subject = Subject::from(format!(
             "{}.CONSUMER.MSG.NEXT.{}.{}",
-            consumer.context.prefix, consumer.info.stream_name, consumer.info.name
-        );
+            consumer.context.prefix(),
+            consumer.info.stream_name,
+            consumer.info.name
+        ));
 
         let (request_result_tx, request_result_rx) = tokio::sync::mpsc::channel(1);
         let (request_tx, mut request_rx) = tokio::sync::watch::channel(());
@@ -955,10 +969,21 @@ impl Stream {
         let task_handle = tokio::task::spawn({
             let batch = batch_config.clone();
             let consumer = consumer.clone();
-            let mut context = consumer.context.clone();
+            let context = consumer.context.clone();
+            let mut client_state = context.client_ref().subscribe_state();
             let inbox = inbox.clone();
             async move {
                 started_rx.await.ok();
+                #[cfg(feature = "server_2_11")]
+                let mut cached_pin_id: Option<String> = None;
+                #[cfg_attr(not(feature = "server_2_11"), allow(unused_mut))]
+                let mut cached_request = serde_json::to_vec(&PullRequest {
+                    batch: &batch,
+                    #[cfg(feature = "server_2_11")]
+                    pin_id: None,
+                })
+                .map(Bytes::from)
+                .unwrap();
                 loop {
                     // this is just in edge case of missing response for some reason.
                     let expires = batch_config
@@ -975,12 +1000,12 @@ impl Stream {
                         .unwrap_or_else(|| Either::Left(future::pending()));
                     // Need to check previous state, as `changed` will always fire on first
                     // call.
-                    let prev_state = context.client.state.borrow().to_owned();
+                    let prev_state = client_state.borrow().to_owned();
                     let mut pending_reset = false;
 
                     tokio::select! {
-                       _ = context.client.state.changed() => {
-                            let state = context.client.state.borrow().to_owned();
+                       _ = client_state.changed() => {
+                            let state = client_state.borrow().to_owned();
                             if !(state == crate::connection::State::Connected
                                 && prev_state != State::Connected) {
                                     continue;
@@ -1008,16 +1033,22 @@ impl Stream {
                             debug!("expired pull request")},
                     }
 
-                    let request = serde_json::to_vec(&PullRequest {
-                        batch: &batch,
-                        #[cfg(feature = "server_2_11")]
-                        pin_id: pin_id_rx.borrow().clone(),
-                    })
-                    .map(Bytes::from)
-                    .unwrap();
+                    #[cfg(feature = "server_2_11")]
+                    {
+                        let current_pin = pin_id_rx.borrow();
+                        if *current_pin != cached_pin_id {
+                            cached_pin_id = current_pin.clone();
+                            cached_request = serde_json::to_vec(&PullRequest {
+                                batch: &batch,
+                                pin_id: cached_pin_id.clone(),
+                            })
+                            .map(Bytes::from)
+                            .unwrap();
+                        }
+                    }
                     let result = context
-                        .client
-                        .publish_with_reply(subject.clone(), inbox.clone(), request.clone())
+                        .client_ref()
+                        .publish_with_reply(subject.clone(), inbox.clone(), cached_request.clone())
                         .await
                         .map(|_| pending_reset);
                     // TODO: add tracing instead of ignoring this.
@@ -1044,7 +1075,7 @@ impl Stream {
             context: consumer.context.clone(),
             pending_request: false,
             terminated: false,
-            heartbeat_timeout: None,
+            heartbeat_timeout: HeartbeatTimer::default(),
             started: Some(started_tx),
             #[cfg(feature = "server_2_11")]
             pin_id: (consumer.config.priority_policy == PriorityPolicy::PinnedClient)
@@ -1207,7 +1238,7 @@ impl futures_util::Stream for Stream {
             trace!("polling subscriber");
             match self.subscriber.receiver.poll_recv(cx) {
                 Poll::Ready(maybe_message) => {
-                    self.heartbeat_timeout = None;
+                    self.heartbeat_timeout.disarm();
                     match maybe_message {
                         Some(message) => match message.status.unwrap_or(StatusCode::OK) {
                             StatusCode::TIMEOUT
@@ -1253,7 +1284,9 @@ impl futures_util::Stream for Stream {
                                 let pending_messages = message
                                     .headers
                                     .as_ref()
-                                    .and_then(|headers| headers.get("Nats-Pending-Messages"))
+                                    .and_then(|headers| {
+                                        headers.get(crate::header::NATS_PENDING_MESSAGES)
+                                    })
                                     .map_or(Ok(self.batch_config.batch), |x| x.as_str().parse())
                                     .map_err(|err| {
                                         MessagesError::with_source(MessagesErrorKind::Other, err)
@@ -1262,7 +1295,9 @@ impl futures_util::Stream for Stream {
                                 let pending_bytes = message
                                     .headers
                                     .as_ref()
-                                    .and_then(|headers| headers.get("Nats-Pending-Bytes"))
+                                    .and_then(|headers| {
+                                        headers.get(crate::header::NATS_PENDING_BYTES)
+                                    })
                                     .map_or(Ok(self.batch_config.max_bytes), |x| x.as_str().parse())
                                     .map_err(|err| {
                                         MessagesError::with_source(MessagesErrorKind::Other, err)
@@ -1339,7 +1374,7 @@ impl futures_util::Stream for Stream {
         }
 
         let idle_heartbeat = self.batch_config.idle_heartbeat;
-        if poll_missed_heartbeat(&mut self.heartbeat_timeout, idle_heartbeat, cx) {
+        if self.heartbeat_timeout.poll_missed(idle_heartbeat, cx) {
             return Poll::Ready(Some(Err(MessagesError::new(
                 MessagesErrorKind::MissingHeartbeat,
             ))));
@@ -2997,4 +3032,75 @@ async fn recreate_consumer_stream(
     .map_err(|err| ConsumerRecreateError::with_source(ConsumerRecreateErrorKind::Recreate, err));
     trace!("recreated consumer");
     stream
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::Batch;
+    use crate::{jetstream::Context, Client, Message, StatusCode, Subscriber};
+    use bytes::Bytes;
+    use futures_util::StreamExt;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{mpsc, watch};
+
+    #[tokio::test]
+    async fn batch_continues_past_idle_heartbeat_without_hanging() {
+        let (_info_tx, info_rx) = watch::channel(None);
+        let (_state_tx, state_rx) = watch::channel(crate::connection::State::Connected);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let client = Client::new(
+            info_rx,
+            state_rx,
+            cmd_tx.clone(),
+            16,
+            "_INBOX".into(),
+            Some(Duration::from_secs(5)),
+            Arc::new(AtomicUsize::new(1024 * 1024)),
+            Arc::new(crate::Statistics::default()),
+            true,
+        );
+        let (msg_tx, msg_rx) = mpsc::channel(4);
+        let subscriber = Subscriber::new(1, cmd_tx, msg_rx);
+        let mut batch = Batch {
+            pending_messages: 1,
+            subscriber,
+            context: Context::new(client),
+            timeout: None,
+            terminated: false,
+        };
+
+        msg_tx
+            .send(Message {
+                subject: "_INBOX.1".into(),
+                reply: None,
+                payload: Bytes::new(),
+                headers: None,
+                status: Some(StatusCode::IDLE_HEARTBEAT),
+                description: Some("Idle Heartbeat".into()),
+                length: 0,
+            })
+            .await
+            .unwrap();
+        msg_tx
+            .send(Message {
+                subject: "events.1".into(),
+                reply: None,
+                payload: Bytes::from_static(b"ok"),
+                headers: None,
+                status: None,
+                description: None,
+                length: 2,
+            })
+            .await
+            .unwrap();
+
+        let item = tokio::time::timeout(Duration::from_secs(1), batch.next())
+            .await
+            .expect("Batch::poll_next must not hang after IDLE_HEARTBEAT")
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.payload.as_ref(), b"ok");
+    }
 }

@@ -87,22 +87,37 @@ fn max_payload_error(sizes: (usize, usize)) -> PublishError {
     )
 }
 
-/// Client is a `Cloneable` handle to NATS connection.
-/// Client should not be created directly. Instead, one of two methods can be used:
-/// [crate::connect] and [crate::ConnectOptions::connect]
-#[derive(Clone, Debug)]
-pub struct Client {
+#[derive(Debug)]
+struct ClientInner {
     info: tokio::sync::watch::Receiver<Option<ServerInfo>>,
-    pub(crate) state: tokio::sync::watch::Receiver<State>,
-    pub(crate) sender: mpsc::Sender<Command>,
-    poll_sender: PollSender<Command>,
-    next_subscription_id: Arc<AtomicU64>,
+    state: tokio::sync::watch::Receiver<State>,
+    sender: mpsc::Sender<Command>,
+    next_subscription_id: AtomicU64,
     subscription_capacity: usize,
-    inbox_prefix: Arc<str>,
+    inbox_prefix: Box<str>,
     request_timeout: Option<Duration>,
     max_payload: Arc<AtomicUsize>,
     connection_stats: Arc<Statistics>,
     skip_subject_validation: bool,
+}
+
+/// Client is a `Cloneable` handle to NATS connection.
+/// Client should not be created directly. Instead, one of two methods can be used:
+/// [crate::connect] and [crate::ConnectOptions::connect]
+#[derive(Debug)]
+pub struct Client {
+    inner: Arc<ClientInner>,
+    poll_sender: Option<PollSender<Command>>,
+}
+
+impl Clone for Client {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            poll_sender: None,
+        }
+    }
 }
 
 pub mod traits {
@@ -184,7 +199,8 @@ impl traits::Publisher for Client {
 
     async fn publish_message(&self, msg: OutboundMessage) -> Result<(), PublishError> {
         if msg.subject.is_empty()
-            || (!self.skip_subject_validation && !crate::is_valid_publish_subject(&msg.subject))
+            || (!self.inner.skip_subject_validation
+                && !crate::is_valid_publish_subject(&msg.subject))
         {
             return Err(PublishError::with_source(
                 PublishErrorKind::InvalidSubject,
@@ -193,7 +209,8 @@ impl traits::Publisher for Client {
         }
         self.check_payload_size(msg.headers.as_ref(), msg.payload.len())
             .map_err(max_payload_error)?;
-        self.sender
+        self.inner
+            .sender
             .send(Command::Publish(msg))
             .await
             .map_err(Into::into)
@@ -209,27 +226,41 @@ impl traits::Subscriber for Client {
     }
 }
 
+impl Client {
+    fn poll_sender_mut(&mut self) -> &mut PollSender<Command> {
+        let sender = &self.inner.sender;
+        self.poll_sender
+            .get_or_insert_with(|| PollSender::new(sender.clone()))
+    }
+}
+
 impl Sink<OutboundMessage> for Client {
     type Error = PublishError;
 
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.poll_sender.poll_ready_unpin(cx).map_err(Into::into)
+        self.poll_sender_mut()
+            .poll_ready_unpin(cx)
+            .map_err(Into::into)
     }
 
     fn start_send(mut self: Pin<&mut Self>, msg: OutboundMessage) -> Result<(), Self::Error> {
         self.check_payload_size(msg.headers.as_ref(), msg.payload.len())
             .map_err(max_payload_error)?;
-        self.poll_sender
+        self.poll_sender_mut()
             .start_send_unpin(Command::Publish(msg))
             .map_err(Into::into)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.poll_sender.poll_flush_unpin(cx).map_err(Into::into)
+        self.poll_sender_mut()
+            .poll_flush_unpin(cx)
+            .map_err(Into::into)
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.poll_sender.poll_close_unpin(cx).map_err(Into::into)
+        self.poll_sender_mut()
+            .poll_close_unpin(cx)
+            .map_err(Into::into)
     }
 }
 
@@ -279,20 +310,31 @@ impl Client {
         statistics: Arc<Statistics>,
         skip_subject_validation: bool,
     ) -> Client {
-        let poll_sender = PollSender::new(sender.clone());
         Client {
-            info,
-            state,
-            sender,
-            poll_sender,
-            next_subscription_id: Arc::new(AtomicU64::new(1)),
-            subscription_capacity: capacity,
-            inbox_prefix: inbox_prefix.into(),
-            request_timeout,
-            max_payload,
-            connection_stats: statistics,
-            skip_subject_validation,
+            inner: Arc::new(ClientInner {
+                info,
+                state,
+                sender,
+                next_subscription_id: AtomicU64::new(1),
+                subscription_capacity: capacity,
+                inbox_prefix: inbox_prefix.into_boxed_str(),
+                request_timeout,
+                max_payload,
+                connection_stats: statistics,
+                skip_subject_validation,
+            }),
+            poll_sender: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn sender(&self) -> &mpsc::Sender<Command> {
+        &self.inner.sender
+    }
+
+    #[inline]
+    pub(crate) fn subscribe_state(&self) -> tokio::sync::watch::Receiver<State> {
+        self.inner.state.clone()
     }
 
     /// Validates a subject for publishing (protocol-framing safety only).
@@ -301,9 +343,9 @@ impl Client {
         &self,
         subject: S,
     ) -> Result<crate::Subject, crate::subject::SubjectError> {
-        let subject = subject.to_subject();
+        let subject = subject.into_subject();
         if subject.is_empty()
-            || (!self.skip_subject_validation && !crate::is_valid_publish_subject(&subject))
+            || (!self.inner.skip_subject_validation && !crate::is_valid_publish_subject(&subject))
         {
             return Err(crate::subject::SubjectError::InvalidFormat);
         }
@@ -316,7 +358,7 @@ impl Client {
         &self,
         subject: S,
     ) -> Result<crate::Subject, crate::subject::SubjectError> {
-        let subject = subject.to_subject();
+        let subject = subject.into_subject();
         if !subject.is_valid() {
             return Err(crate::subject::SubjectError::InvalidFormat);
         }
@@ -335,7 +377,7 @@ impl Client {
     /// # }
     /// ```
     pub fn timeout(&self) -> Option<Duration> {
-        self.request_timeout
+        self.inner.request_timeout
     }
 
     /// Returns the last received info from the server if one has been observed.
@@ -359,7 +401,7 @@ impl Client {
     /// ```
     pub fn try_server_info(&self) -> Option<ServerInfo> {
         // We ignore notifying the watcher, as that requires mutable client reference.
-        self.info.borrow().clone()
+        self.inner.info.borrow().clone()
     }
 
     /// Returns last received info from the server.
@@ -394,7 +436,7 @@ impl Client {
     /// # }
     /// ```
     pub fn max_payload(&self) -> usize {
-        self.max_payload.load(Ordering::Relaxed)
+        self.inner.max_payload.load(Ordering::Relaxed)
     }
 
     /// Checks the wire size (serialized headers + payload, matching the server's
@@ -405,9 +447,9 @@ impl Client {
         headers: Option<&HeaderMap>,
         payload_len: usize,
     ) -> Result<(), (usize, usize)> {
-        let max_payload = self.max_payload.load(Ordering::Relaxed);
+        let max_payload = self.inner.max_payload.load(Ordering::Relaxed);
         let size = match headers {
-            Some(headers) if !headers.is_empty() => headers.wire_len() + payload_len,
+            Some(headers) if !headers.is_empty() => headers.wire_len().saturating_add(payload_len),
             _ => payload_len,
         };
         if size > max_payload {
@@ -487,7 +529,8 @@ impl Client {
         self.check_payload_size(None, payload.len())
             .map_err(max_payload_error)?;
 
-        self.sender
+        self.inner
+            .sender
             .send(Command::Publish(OutboundMessage {
                 subject,
                 payload,
@@ -530,7 +573,8 @@ impl Client {
         self.check_payload_size(Some(&headers), payload.len())
             .map_err(max_payload_error)?;
 
-        self.sender
+        self.inner
+            .sender
             .send(Command::Publish(OutboundMessage {
                 subject,
                 payload,
@@ -573,7 +617,8 @@ impl Client {
         self.check_payload_size(None, payload.len())
             .map_err(max_payload_error)?;
 
-        self.sender
+        self.inner
+            .sender
             .send(Command::Publish(OutboundMessage {
                 subject,
                 payload,
@@ -619,7 +664,8 @@ impl Client {
         self.check_payload_size(Some(&headers), payload.len())
             .map_err(max_payload_error)?;
 
-        self.sender
+        self.inner
+            .sender
             .send(Command::Publish(OutboundMessage {
                 subject,
                 payload,
@@ -713,7 +759,7 @@ impl Client {
         })?;
 
         if let Some(inbox) = request.inbox {
-            let timeout = request.timeout.unwrap_or(self.request_timeout);
+            let timeout = request.timeout.unwrap_or(self.inner.request_timeout);
             let mut subscriber = self.subscribe(inbox.clone()).await?;
             let payload: Bytes = request.payload.unwrap_or_default();
             match request.headers {
@@ -752,7 +798,8 @@ impl Client {
             let payload = request.payload.unwrap_or_default();
             let headers = request.headers;
 
-            self.sender
+            self.inner
+                .sender
                 .send(Command::Request {
                     subject,
                     payload,
@@ -762,7 +809,7 @@ impl Client {
                 .map_err(|err| RequestError::with_source(RequestErrorKind::Other, err))
                 .await?;
 
-            let timeout = request.timeout.unwrap_or(self.request_timeout);
+            let timeout = request.timeout.unwrap_or(self.inner.request_timeout);
             let request = match timeout {
                 Some(timeout) => {
                     tokio::time::timeout(timeout, receiver)
@@ -801,7 +848,11 @@ impl Client {
     /// # }
     /// ```
     pub fn new_inbox(&self) -> String {
-        format!("{}.{}", self.inbox_prefix, crate::id_generator::next())
+        format!(
+            "{}.{}",
+            self.inner.inbox_prefix,
+            crate::id_generator::next()
+        )
     }
 
     /// Subscribes to a subject to receive [messages][Message].
@@ -825,11 +876,11 @@ impl Client {
     /// # }
     /// ```
     pub async fn subscribe<S: ToSubject>(&self, subject: S) -> Result<Subscriber, SubscribeError> {
-        let (sender, receiver) = mpsc::channel(self.subscription_capacity);
+        let (sender, receiver) = mpsc::channel(self.inner.subscription_capacity);
         let sid = self
             .subscribe_into(subject, None, Delivery::Own(sender))
             .await?;
-        Ok(Subscriber::new(sid, self.sender.clone(), receiver))
+        Ok(Subscriber::new(sid, self.inner.sender.clone(), receiver))
     }
 
     /// Subscribes to a subject, delivering its messages into a channel the caller owns.
@@ -866,7 +917,7 @@ impl Client {
         let sid = self
             .subscribe_into(subject, None, Delivery::Shared(sender))
             .await?;
-        Ok(SubscriptionHandle::new(sid, self.sender.clone()))
+        Ok(SubscriptionHandle::new(sid, self.inner.sender.clone()))
     }
 
     /// Subscribes to a subject and hands each message to `route` on the connection task, as it
@@ -901,7 +952,7 @@ impl Client {
         let sid = self
             .subscribe_into(subject, None, Delivery::Routed(Box::new(route)))
             .await?;
-        Ok(SubscriptionHandle::new(sid, self.sender.clone()))
+        Ok(SubscriptionHandle::new(sid, self.inner.sender.clone()))
     }
 
     /// Checks `message` as [Client::check_outbound] does, then adds it to the end of `batch`.
@@ -922,6 +973,52 @@ impl Client {
             &payload,
             reply.as_ref(),
             headers.as_ref(),
+        );
+        batch.messages += 1;
+        Ok(())
+    }
+
+    /// Checks and appends one publish whose payload is split across `parts` straight into `batch`
+    /// without concatenating `parts` into an intermediate buffer.
+    pub fn batch_slices(
+        &self,
+        batch: &mut Batch,
+        subject: &crate::Subject,
+        reply: Option<&crate::Subject>,
+        headers: Option<&HeaderMap>,
+        parts: &[&[u8]],
+    ) -> Result<(), PublishError> {
+        if subject.is_empty()
+            || (!self.inner.skip_subject_validation && !crate::is_valid_publish_subject(subject))
+        {
+            return Err(PublishError::with_source(
+                PublishErrorKind::InvalidSubject,
+                crate::subject::SubjectError::InvalidFormat,
+            ));
+        }
+        if let Some(reply) = reply {
+            if reply.is_empty()
+                || (!self.inner.skip_subject_validation && !crate::is_valid_publish_subject(reply))
+            {
+                return Err(PublishError::with_source(
+                    PublishErrorKind::InvalidSubject,
+                    crate::subject::SubjectError::InvalidFormat,
+                ));
+            }
+        }
+        let payload_len = parts
+            .iter()
+            .try_fold(0usize, |acc, part| acc.checked_add(part.len()))
+            .ok_or_else(|| max_payload_error((self.max_payload(), usize::MAX)))?;
+        self.check_payload_size(headers, payload_len)
+            .map_err(max_payload_error)?;
+        crate::connection::encode_publish_slices(
+            &mut batch.wire,
+            subject,
+            parts,
+            payload_len,
+            reply,
+            headers,
         );
         batch.messages += 1;
         Ok(())
@@ -963,7 +1060,7 @@ impl Client {
             messages: batch.messages as u64,
         };
         batch.messages = 0;
-        self.sender.send(command).await?;
+        self.inner.sender.send(command).await?;
         Ok(())
     }
 
@@ -975,7 +1072,8 @@ impl Client {
     /// collects it and learn which one would fail.
     pub fn check_outbound(&self, message: &OutboundMessage) -> Result<(), PublishError> {
         if message.subject.is_empty()
-            || (!self.skip_subject_validation && !crate::is_valid_publish_subject(&message.subject))
+            || (!self.inner.skip_subject_validation
+                && !crate::is_valid_publish_subject(&message.subject))
         {
             return Err(PublishError::with_source(
                 PublishErrorKind::InvalidSubject,
@@ -1002,8 +1100,12 @@ impl Client {
             }
         }
 
-        let sid = self.next_subscription_id.fetch_add(1, Ordering::Relaxed);
-        self.sender
+        let sid = self
+            .inner
+            .next_subscription_id
+            .fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .sender
             .send(Command::Subscribe {
                 sid,
                 subject,
@@ -1041,11 +1143,11 @@ impl Client {
         subject: S,
         queue_group: String,
     ) -> Result<Subscriber, SubscribeError> {
-        let (sender, receiver) = mpsc::channel(self.subscription_capacity);
+        let (sender, receiver) = mpsc::channel(self.inner.subscription_capacity);
         let sid = self
             .subscribe_into(subject, Some(queue_group), Delivery::Own(sender))
             .await?;
-        Ok(Subscriber::new(sid, self.sender.clone(), receiver))
+        Ok(Subscriber::new(sid, self.inner.sender.clone(), receiver))
     }
 
     /// Subscribes to a subject with a queue group, delivering its messages into a channel the
@@ -1076,7 +1178,7 @@ impl Client {
         let sid = self
             .subscribe_into(subject, Some(queue_group), Delivery::Shared(sender))
             .await?;
-        Ok(SubscriptionHandle::new(sid, self.sender.clone()))
+        Ok(SubscriptionHandle::new(sid, self.inner.sender.clone()))
     }
 
     /// Flushes the internal buffer ensuring that all messages are sent.
@@ -1093,7 +1195,8 @@ impl Client {
     /// ```
     pub async fn flush(&self) -> Result<(), FlushError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.sender
+        self.inner
+            .sender
             .send(Command::Flush { observer: tx })
             .await
             .map_err(|err| FlushError::with_source(FlushErrorKind::SendError, err))?;
@@ -1134,18 +1237,18 @@ impl Client {
     /// # }
     /// ```
     pub async fn drain(&self) -> Result<(), DrainError> {
-        let mut state = self.state.clone();
+        let mut state = self.inner.state.clone();
         let connected = *state.borrow_and_update() == State::Connected;
         let (observer, drained) = oneshot::channel();
         let command = Command::DrainClient { observer };
         let lost = || DrainError(Box::new(io::Error::from(io::ErrorKind::NotConnected)));
         if !connected {
             // A full queue waits on the reconnect, so the drain is queued only where it fits
-            let _queued = self.sender.try_send(command);
+            let _queued = self.inner.sender.try_send(command);
             return Err(lost());
         }
         let drain = async {
-            self.sender.send(command).await?;
+            self.inner.sender.send(command).await?;
             drained.await.map_err(|_| lost())
         };
         // A connection that changed state since the drain began lost what it was sending
@@ -1168,7 +1271,7 @@ impl Client {
     /// # }
     /// ```
     pub fn connection_state(&self) -> State {
-        self.state.borrow().to_owned()
+        self.inner.state.borrow().to_owned()
     }
 
     /// Forces the client to reconnect.
@@ -1188,7 +1291,8 @@ impl Client {
     /// # }
     /// ```
     pub async fn force_reconnect(&self) -> Result<(), ReconnectError> {
-        self.sender
+        self.inner
+            .sender
             .send(Command::Reconnect)
             .await
             .map_err(Into::into)
@@ -1260,7 +1364,8 @@ impl Client {
         }
 
         let (tx, rx) = oneshot::channel();
-        self.sender
+        self.inner
+            .sender
             .send(Command::SetServerPool {
                 servers,
                 result: tx,
@@ -1299,7 +1404,8 @@ impl Client {
     /// ```
     pub async fn server_pool(&self) -> Result<Vec<crate::Server>, ServerPoolError> {
         let (tx, rx) = oneshot::channel();
-        self.sender
+        self.inner
+            .sender
             .send(Command::ServerPool { result: tx })
             .await
             .map_err(|err| ServerPoolError::with_source(ServerPoolErrorKind::Send, err))?;
@@ -1325,7 +1431,7 @@ impl Client {
     /// # }
     /// ```
     pub fn statistics(&self) -> Arc<Statistics> {
-        self.connection_stats.clone()
+        self.inner.connection_stats.clone()
     }
 }
 

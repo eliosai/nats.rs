@@ -23,6 +23,7 @@ use crate::{is_valid_subject, jetstream, Client, Command, Message, StatusCode};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::{Future, StreamExt, TryFutureExt};
+use pin_project::{pin_project, pinned_drop};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{self, json};
@@ -118,20 +119,25 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// request timeout was set.
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A context which can perform jetstream scoped requests. API requests are bounded by the
-/// connection's request timeout unless a context timeout is set, see
-/// [`ContextBuilder::timeout`].
-#[derive(Debug, Clone)]
-pub struct Context {
+#[derive(Debug)]
+pub(crate) struct ContextInner {
     pub(crate) client: Client,
     pub(crate) prefix: String,
-    /// The timeout set with `ContextBuilder::timeout` or `set_timeout`, if any.
-    pub(crate) timeout: Option<Duration>,
     pub(crate) max_ack_semaphore: Arc<tokio::sync::Semaphore>,
     pub(crate) ack_sender:
         tokio::sync::mpsc::Sender<(oneshot::Receiver<Message>, OwnedSemaphorePermit)>,
     pub(crate) backpressure_on_inflight: bool,
     pub(crate) semaphore_capacity: usize,
+}
+
+/// A context which can perform jetstream scoped requests. API requests are bounded by the
+/// connection's request timeout unless a context timeout is set, see
+/// [`ContextBuilder::timeout`].
+#[derive(Debug, Clone)]
+pub struct Context {
+    pub(crate) inner: Arc<ContextInner>,
+    /// The timeout set with `ContextBuilder::timeout` or `set_timeout`, if any.
+    pub(crate) timeout: Option<Duration>,
 }
 
 fn spawn_acker(
@@ -350,13 +356,15 @@ where
         let stream = ReceiverStream::new(rx);
         spawn_acker(stream, self.ack_timeout, self.concurrency_limit);
         Context {
-            client,
-            prefix: self.prefix,
+            inner: Arc::new(ContextInner {
+                client,
+                prefix: self.prefix,
+                max_ack_semaphore: Arc::new(tokio::sync::Semaphore::new(self.semaphore_capacity)),
+                ack_sender: tx,
+                backpressure_on_inflight: self.backpressure_on_inflight,
+                semaphore_capacity: self.semaphore_capacity,
+            }),
             timeout: self.timeout,
-            max_ack_semaphore: Arc::new(tokio::sync::Semaphore::new(self.semaphore_capacity)),
-            ack_sender: tx,
-            backpressure_on_inflight: self.backpressure_on_inflight,
-            semaphore_capacity: self.semaphore_capacity,
         }
     }
 }
@@ -364,6 +372,16 @@ where
 impl Context {
     pub(crate) fn new(client: Client) -> Context {
         ContextBuilder::default().build(client)
+    }
+
+    #[inline]
+    pub(crate) fn client_ref(&self) -> &Client {
+        &self.inner.client
+    }
+
+    #[inline]
+    pub(crate) fn prefix(&self) -> &str {
+        &self.inner.prefix
     }
 
     /// Sets the timeout for JetStream API requests, publish acks and double acks, for this
@@ -394,7 +412,7 @@ impl Context {
     /// a connection request timeout they fall back to 10 seconds instead of waiting forever.
     pub(crate) fn recovery_context(&self) -> Context {
         let mut context = self.clone();
-        if context.timeout.is_none() && context.client.timeout().is_none() {
+        if context.timeout.is_none() && context.inner.client.timeout().is_none() {
             context.timeout = Some(RECOVERY_TIMEOUT);
         }
         context
@@ -402,7 +420,7 @@ impl Context {
 
     /// Return a clone of the underlying NATS client.
     pub fn client(&self) -> Client {
-        self.client.clone()
+        self.inner.client.clone()
     }
 
     /// Waits until all pending `acks` are received from the server.
@@ -411,8 +429,9 @@ impl Context {
     /// be published after you call this method.
     /// Useful in testing, or maybe batching.
     pub async fn wait_for_acks(&self) {
-        self.max_ack_semaphore
-            .acquire_many(self.semaphore_capacity as u32)
+        self.inner
+            .max_ack_semaphore
+            .acquire_many(self.inner.semaphore_capacity as u32)
             .await
             .ok();
     }
@@ -540,13 +559,15 @@ impl Context {
         publish: PublishMessage,
     ) -> Result<PublishAckFuture, PublishError> {
         let subject = self
+            .inner
             .client
             .maybe_validate_publish_subject(subject)
             .map_err(|e| PublishError::with_source(PublishErrorKind::Other, e))?;
 
         // Reject oversized messages before taking an ack permit, else the
         // publish is sent and we wait for an ack that never arrives.
-        self.client
+        self.inner
+            .client
             .check_payload_size(publish.headers.as_ref(), publish.payload.len())
             .map_err(|sizes| {
                 PublishError::with_source(
@@ -555,16 +576,18 @@ impl Context {
                 )
             })?;
 
-        let permit = if self.backpressure_on_inflight {
+        let permit = if self.inner.backpressure_on_inflight {
             // When backpressure is enabled, wait for a permit to become available
-            self.max_ack_semaphore
+            self.inner
+                .max_ack_semaphore
                 .clone()
                 .acquire_owned()
                 .await
                 .map_err(|err| PublishError::with_source(PublishErrorKind::Other, err))?
         } else {
             // When backpressure is disabled, error immediately if no permits available
-            self.max_ack_semaphore
+            self.inner
+                .max_ack_semaphore
                 .clone()
                 .try_acquire_owned()
                 .map_err(|err| match err {
@@ -576,28 +599,39 @@ impl Context {
         };
 
         let (sender, receiver) = oneshot::channel();
-
-        let send_fut = self
-            .client
-            .sender
-            .send(Command::Request {
-                subject,
-                payload: publish.payload,
-                headers: publish.headers,
-                sender,
-            })
-            .map_err(|err| PublishError::with_source(PublishErrorKind::Other, err));
-
+        let command = Command::Request {
+            subject,
+            payload: publish.payload,
+            headers: publish.headers,
+            sender,
+        };
         let timeout = self.timeout_or_default();
-        tokio::time::timeout(timeout, send_fut)
-            .map_err(|_elapsed| PublishError::new(PublishErrorKind::TimedOut))
-            .await??;
+        match self.inner.client.sender().try_send(command) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(command)) => {
+                let send_fut = self
+                    .inner
+                    .client
+                    .sender()
+                    .send(command)
+                    .map_err(|err| PublishError::with_source(PublishErrorKind::Other, err));
+                tokio::time::timeout(timeout, send_fut)
+                    .map_err(|_elapsed| PublishError::new(PublishErrorKind::TimedOut))
+                    .await??;
+            }
+            Err(mpsc::error::TrySendError::Closed(command)) => {
+                return Err(PublishError::with_source(
+                    PublishErrorKind::Other,
+                    mpsc::error::SendError(command),
+                ));
+            }
+        }
 
         Ok(PublishAckFuture {
             timeout,
             subscription: Some(receiver),
             permit: Some(permit),
-            tx: self.ack_sender.clone(),
+            tx: Some(self.inner.ack_sender.clone()),
         })
     }
 
@@ -1100,7 +1134,7 @@ impl Context {
             stream_name,
             stream: stream.clone(),
             put_prefix: None,
-            use_jetstream_prefix: self.prefix != "$JS.API",
+            use_jetstream_prefix: self.inner.prefix != "$JS.API",
         };
         if let Some(ref mirror) = stream.info.config.mirror {
             let bucket = mirror.name.trim_start_matches("KV_");
@@ -1163,7 +1197,7 @@ impl Context {
             }
         })?;
 
-        Ok(map_to_kv(stream, self.prefix.clone(), bucket_name))
+        Ok(map_to_kv(stream, self.inner.prefix.clone(), bucket_name))
     }
 
     /// Updates an existing key-value bucket.
@@ -1219,7 +1253,7 @@ impl Context {
             name: stream_name,
         };
 
-        Ok(map_to_kv(stream, self.prefix.clone(), bucket_name))
+        Ok(map_to_kv(stream, self.inner.prefix.clone(), bucket_name))
     }
 
     /// Tries to update an existing Key-Value bucket. If it does not exist, creates it.
@@ -1272,7 +1306,7 @@ impl Context {
             name: stream_name,
         };
 
-        Ok(map_to_kv(stream, self.prefix.clone(), bucket_name))
+        Ok(map_to_kv(stream, self.inner.prefix.clone(), bucket_name))
     }
 
     /// Deletes given key-value bucket.
@@ -1609,7 +1643,34 @@ impl Context {
         T: ?Sized + Serialize,
         V: DeserializeOwned,
     {
-        let subject = subject.to_subject();
+        let message = self.request_raw(subject, payload).await?;
+        let response = serde_json::from_slice(message.payload.as_ref())
+            .map_err(|err| RequestError::with_source(RequestErrorKind::Other, err))?;
+
+        Ok(response)
+    }
+
+    pub(crate) async fn request_response<S, T, V>(
+        &self,
+        subject: S,
+        payload: &T,
+    ) -> Result<Response<V>, RequestError>
+    where
+        S: ToSubject,
+        T: ?Sized + Serialize,
+        V: DeserializeOwned,
+    {
+        let message = self.request_raw(subject, payload).await?;
+        Response::from_slice(message.payload.as_ref())
+            .map_err(|err| RequestError::with_source(RequestErrorKind::Other, err))
+    }
+
+    async fn request_raw<S, T>(&self, subject: S, payload: &T) -> Result<Message, RequestError>
+    where
+        S: ToSubject,
+        T: ?Sized + Serialize,
+    {
+        let subject = subject.into_subject();
         let body = serde_json::to_vec(&payload)
             .map(Bytes::from)
             .map_err(|err| RequestError::with_source(RequestErrorKind::Other, err))?;
@@ -1618,17 +1679,18 @@ impl Context {
 
         let request = self.apply_timeout(crate::client::Request::new().payload(body));
         let message = self
+            .inner
             .client
-            .send_request(format!("{}.{}", self.prefix, subject.as_ref()), request)
+            .send_request(
+                format!("{}.{}", self.inner.prefix, subject.as_ref()),
+                request,
+            )
             .await?;
         debug!(
             "JetStream request response: {:?}",
             from_utf8(&message.payload)
         );
-        let response = serde_json::from_slice(message.payload.as_ref())
-            .map_err(|err| RequestError::with_source(RequestErrorKind::Other, err))?;
-
-        Ok(response)
+        Ok(message)
     }
 
     /// Send a JetStream API request without waiting for a response.
@@ -1644,18 +1706,22 @@ impl Context {
         subject: S,
         request: crate::client::Request,
     ) -> Result<(), crate::PublishError> {
-        let prefixed_subject = format!("{}.{}", self.prefix, subject.to_subject());
-        let inbox = request.inbox.unwrap_or_else(|| self.client.new_inbox());
+        let prefixed_subject = format!("{}.{}", self.inner.prefix, subject.into_subject());
+        let inbox = request
+            .inbox
+            .unwrap_or_else(|| self.inner.client.new_inbox());
         let payload = request.payload.unwrap_or_default();
 
         match request.headers {
             Some(headers) => {
-                self.client
+                self.inner
+                    .client
                     .publish_with_reply_and_headers(prefixed_subject, inbox, headers, payload)
                     .await
             }
             None => {
-                self.client
+                self.inner
+                    .client
                     .publish_with_reply(prefixed_subject, inbox, payload)
                     .await
             }
@@ -1804,7 +1870,8 @@ impl crate::client::traits::Requester for Context {
         subject: S,
         request: crate::Request,
     ) -> impl Future<Output = Result<Message, crate::RequestError>> {
-        self.client
+        self.inner
+            .client
             .send_request(subject, self.apply_timeout(request))
     }
 }
@@ -1820,14 +1887,16 @@ impl crate::client::traits::Publisher for Context {
         S: ToSubject,
         R: ToSubject,
     {
-        self.client.publish_with_reply(subject, reply, payload)
+        self.inner
+            .client
+            .publish_with_reply(subject, reply, payload)
     }
 
     fn publish_message(
         &self,
         msg: crate::message::OutboundMessage,
     ) -> impl Future<Output = Result<(), crate::PublishError>> {
-        self.client.publish_message(msg)
+        self.inner.client.publish_message(msg)
     }
 }
 
@@ -1926,59 +1995,160 @@ pub struct PublishAckFuture {
     timeout: Duration,
     subscription: Option<oneshot::Receiver<Message>>,
     permit: Option<OwnedSemaphorePermit>,
-    tx: mpsc::Sender<(oneshot::Receiver<Message>, OwnedSemaphorePermit)>,
+    tx: Option<mpsc::Sender<(oneshot::Receiver<Message>, OwnedSemaphorePermit)>>,
 }
 
 impl Drop for PublishAckFuture {
     fn drop(&mut self) {
-        if let (Some(sub), Some(permit)) = (self.subscription.take(), self.permit.take()) {
-            if let Err(err) = self.tx.try_send((sub, permit)) {
+        if let (Some(sub), Some(permit), Some(tx)) =
+            (self.subscription.take(), self.permit.take(), self.tx.take())
+        {
+            if let Err(err) = tx.try_send((sub, permit)) {
                 tracing::warn!("failed to pass future permit to the acker: {}", err);
             }
         }
     }
 }
 
-impl PublishAckFuture {
-    async fn next_with_timeout(mut self) -> Result<PublishAck, PublishError> {
-        let next = tokio::time::timeout(self.timeout, self.subscription.take().unwrap())
-            .await
-            .map_err(|_| PublishError::new(PublishErrorKind::TimedOut))?;
-        next.map_or_else(
-            |_| Err(PublishError::new(PublishErrorKind::BrokenPipe)),
-            |m| {
-                if m.status == Some(StatusCode::NO_RESPONDERS) {
-                    return Err(PublishError::new(PublishErrorKind::StreamNotFound));
-                }
-                let response = serde_json::from_slice(m.payload.as_ref())
-                    .map_err(|err| PublishError::with_source(PublishErrorKind::Other, err))?;
-                match response {
-                    Response::Err { error } => match error.error_code() {
-                        ErrorCode::STREAM_WRONG_LAST_MESSAGE_ID => Err(PublishError::with_source(
-                            PublishErrorKind::WrongLastMessageId,
-                            error,
-                        )),
-                        ErrorCode::STREAM_WRONG_LAST_SEQUENCE => Err(PublishError::with_source(
-                            PublishErrorKind::WrongLastSequence,
-                            error,
-                        )),
-                        _ => Err(PublishError::with_source(PublishErrorKind::Other, error)),
-                    },
-                    Response::Ok(publish_ack) => Ok(publish_ack),
-                }
-            },
-        )
+#[derive(Deserialize)]
+struct PublishAckWire {
+    #[serde(default)]
+    error: Option<super::errors::Error>,
+    #[serde(default)]
+    stream: Option<String>,
+    #[serde(default, rename = "seq")]
+    sequence: Option<u64>,
+    #[serde(default)]
+    domain: String,
+    #[serde(default)]
+    duplicate: bool,
+    #[serde(default, rename = "val")]
+    value: Option<String>,
+    #[cfg(feature = "server_2_14")]
+    #[serde(default, rename = "batch")]
+    batch_id: Option<String>,
+    #[cfg(feature = "server_2_14")]
+    #[serde(default, rename = "count")]
+    batch_size: Option<u64>,
+}
+
+fn decode_publish_ack(message: Message) -> Result<PublishAck, PublishError> {
+    if message.status == Some(StatusCode::NO_RESPONDERS) {
+        return Err(PublishError::new(PublishErrorKind::StreamNotFound));
+    }
+    let wire: PublishAckWire = serde_json::from_slice(message.payload.as_ref())
+        .map_err(|err| PublishError::with_source(PublishErrorKind::Other, err))?;
+    if let Some(error) = wire.error {
+        return match error.error_code() {
+            ErrorCode::STREAM_WRONG_LAST_MESSAGE_ID => Err(PublishError::with_source(
+                PublishErrorKind::WrongLastMessageId,
+                error,
+            )),
+            ErrorCode::STREAM_WRONG_LAST_SEQUENCE => Err(PublishError::with_source(
+                PublishErrorKind::WrongLastSequence,
+                error,
+            )),
+            _ => Err(PublishError::with_source(PublishErrorKind::Other, error)),
+        };
+    }
+    match (wire.stream, wire.sequence) {
+        (Some(stream), Some(sequence)) => Ok(PublishAck {
+            stream,
+            sequence,
+            domain: wire.domain,
+            duplicate: wire.duplicate,
+            value: wire.value,
+            #[cfg(feature = "server_2_14")]
+            batch_id: wire.batch_id,
+            #[cfg(feature = "server_2_14")]
+            batch_size: wire.batch_size,
+        }),
+        _ => Err(PublishError::with_source(
+            PublishErrorKind::Other,
+            "invalid publish ack: missing stream or seq",
+        )),
     }
 }
+
+/// Concrete [`Future`] returned by awaiting a [`PublishAckFuture`], avoiding heap boxing and
+/// skipping timer registration whenever the acknowledgment is already buffered.
+#[pin_project(PinnedDrop)]
+#[derive(Debug)]
+pub struct PublishAckIntoFuture {
+    timeout: Duration,
+    subscription: Option<oneshot::Receiver<Message>>,
+    permit: Option<OwnedSemaphorePermit>,
+    tx: Option<mpsc::Sender<(oneshot::Receiver<Message>, OwnedSemaphorePermit)>>,
+    polled: bool,
+    #[pin]
+    sleep: Option<tokio::time::Sleep>,
+}
+
+#[pinned_drop]
+impl PinnedDrop for PublishAckIntoFuture {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        if !*this.polled {
+            if let (Some(sub), Some(permit), Some(tx)) =
+                (this.subscription.take(), this.permit.take(), this.tx.take())
+            {
+                if let Err(err) = tx.try_send((sub, permit)) {
+                    tracing::warn!("failed to pass future permit to the acker: {}", err);
+                }
+            }
+        }
+    }
+}
+
+impl Future for PublishAckIntoFuture {
+    type Output = Result<PublishAck, PublishError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        *this.polled = true;
+        let Some(rx) = this.subscription.as_mut() else {
+            return Poll::Ready(Err(PublishError::new(PublishErrorKind::BrokenPipe)));
+        };
+
+        if let Poll::Ready(result) = Pin::new(rx).poll(cx) {
+            *this.subscription = None;
+            *this.permit = None;
+            this.sleep.set(None);
+            return Poll::Ready(match result {
+                Ok(message) => decode_publish_ack(message),
+                Err(_) => Err(PublishError::new(PublishErrorKind::BrokenPipe)),
+            });
+        }
+
+        if this.sleep.is_none() {
+            this.sleep.set(Some(tokio::time::sleep(*this.timeout)));
+        }
+        if let Some(sleep) = this.sleep.as_mut().as_pin_mut() {
+            if sleep.poll(cx).is_ready() {
+                *this.subscription = None;
+                *this.permit = None;
+                this.sleep.set(None);
+                return Poll::Ready(Err(PublishError::new(PublishErrorKind::TimedOut)));
+            }
+        }
+        Poll::Pending
+    }
+}
+
 impl IntoFuture for PublishAckFuture {
     type Output = Result<PublishAck, PublishError>;
 
-    type IntoFuture = Pin<Box<dyn Future<Output = Result<PublishAck, PublishError>> + Send>>;
+    type IntoFuture = PublishAckIntoFuture;
 
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(std::future::IntoFuture::into_future(
-            self.next_with_timeout(),
-        ))
+    fn into_future(mut self) -> Self::IntoFuture {
+        PublishAckIntoFuture {
+            timeout: self.timeout,
+            subscription: self.subscription.take(),
+            permit: self.permit.take(),
+            tx: self.tx.take(),
+            polled: false,
+            sleep: None,
+        }
     }
 }
 
@@ -2667,4 +2837,104 @@ fn kv_to_stream_config(
         subject_delete_marker_ttl,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod publish_ack_tests {
+    use super::{decode_publish_ack, PublishAckFuture, PublishErrorKind};
+    use crate::{Message, StatusCode};
+    use bytes::Bytes;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{mpsc, oneshot, Semaphore};
+
+    fn msg(payload: &'static [u8], status: Option<StatusCode>) -> Message {
+        Message {
+            subject: "_INBOX.1".into(),
+            reply: None,
+            payload: Bytes::from_static(payload),
+            headers: None,
+            status,
+            description: None,
+            length: payload.len(),
+        }
+    }
+
+    #[test]
+    fn decode_publish_ack_handles_ok_and_errors() {
+        let ack = decode_publish_ack(msg(
+            br#"{"stream":"EVENTS","seq":42,"duplicate":true}"#,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(ack.stream, "EVENTS");
+        assert_eq!(ack.sequence, 42);
+        assert!(ack.duplicate);
+
+        let err = decode_publish_ack(msg(b"", Some(StatusCode::NO_RESPONDERS))).unwrap_err();
+        assert_eq!(err.kind(), PublishErrorKind::StreamNotFound);
+
+        let err = decode_publish_ack(msg(
+            br#"{"error":{"code":400,"err_code":10071,"description":"wrong last sequence"}}"#,
+            None,
+        ))
+        .unwrap_err();
+        assert_eq!(err.kind(), PublishErrorKind::WrongLastSequence);
+
+        let err = decode_publish_ack(msg(
+            br#"{"error":{"code":400,"err_code":10070,"description":"wrong last msg id"}}"#,
+            None,
+        ))
+        .unwrap_err();
+        assert_eq!(err.kind(), PublishErrorKind::WrongLastMessageId);
+
+        let err = decode_publish_ack(msg(br#"{"domain":"hub"}"#, None)).unwrap_err();
+        assert_eq!(err.kind(), PublishErrorKind::Other);
+    }
+
+    #[tokio::test]
+    async fn publish_ack_future_resolves_immediately_and_times_out() {
+        let sem = Arc::new(Semaphore::new(2));
+        let (ack_tx, _ack_rx) = mpsc::channel(2);
+
+        // Pre-resolved ack resolves immediately without needing the timeout timer.
+        let (tx, rx) = oneshot::channel();
+        tx.send(msg(br#"{"stream":"S","seq":7}"#, None)).unwrap();
+        let fut = PublishAckFuture {
+            timeout: Duration::from_secs(5),
+            subscription: Some(rx),
+            permit: Some(sem.clone().acquire_owned().await.unwrap()),
+            tx: Some(ack_tx.clone()),
+        };
+        let ack = fut.await.unwrap();
+        assert_eq!(ack.sequence, 7);
+        assert_eq!(sem.available_permits(), 2);
+
+        // Unanswered ack times out and releases permit.
+        let (_tx, rx) = oneshot::channel();
+        let fut = PublishAckFuture {
+            timeout: Duration::from_millis(20),
+            subscription: Some(rx),
+            permit: Some(sem.clone().acquire_owned().await.unwrap()),
+            tx: Some(ack_tx.clone()),
+        };
+        let err = fut.await.unwrap_err();
+        assert_eq!(err.kind(), PublishErrorKind::TimedOut);
+        assert_eq!(sem.available_permits(), 2);
+
+        // Unpolled IntoFuture hands permit off to acker on drop.
+        let (_tx, rx) = oneshot::channel();
+        let (handoff_tx, mut handoff_rx) = mpsc::channel(2);
+        let into_fut = std::future::IntoFuture::into_future(PublishAckFuture {
+            timeout: Duration::from_secs(5),
+            subscription: Some(rx),
+            permit: Some(sem.clone().acquire_owned().await.unwrap()),
+            tx: Some(handoff_tx),
+        });
+        drop(into_fut);
+        let (_sub, permit) = handoff_rx.try_recv().unwrap();
+        assert_eq!(sem.available_permits(), 1);
+        drop(permit);
+        assert_eq!(sem.available_permits(), 2);
+    }
 }

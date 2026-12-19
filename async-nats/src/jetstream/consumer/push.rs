@@ -12,8 +12,8 @@
 // limitations under the License.
 
 use super::{
-    backoff, poll_missed_heartbeat, AckPolicy, Consumer, DeliverPolicy, FromConsumer,
-    IntoConsumerConfig, ReplayPolicy, StreamError, StreamErrorKind,
+    backoff, AckPolicy, Consumer, DeliverPolicy, FromConsumer, HeartbeatTimer, IntoConsumerConfig,
+    ReplayPolicy, StreamError, StreamErrorKind,
 };
 
 #[cfg(feature = "server_2_11")]
@@ -93,13 +93,13 @@ impl Consumer<Config> {
         let deliver_subject = self.info.config.deliver_subject.clone().unwrap();
         let subscriber = if let Some(ref group) = self.info.config.deliver_group {
             self.context
-                .client
+                .client_ref()
                 .queue_subscribe(deliver_subject, group.to_owned())
                 .await
                 .map_err(|err| StreamError::with_source(StreamErrorKind::Other, err))?
         } else {
             self.context
-                .client
+                .client_ref()
                 .subscribe(deliver_subject)
                 .await
                 .map_err(|err| StreamError::with_source(StreamErrorKind::Other, err))?
@@ -109,8 +109,25 @@ impl Consumer<Config> {
             context: self.context.clone(),
             config: self.config.clone(),
             subscriber,
-            heartbeat_sleep: None,
+            heartbeat_sleep: HeartbeatTimer::default(),
         })
+    }
+}
+
+fn send_flow_control(client: &crate::Client, subject: crate::Subject) {
+    let command = crate::Command::Publish(crate::message::OutboundMessage {
+        subject,
+        payload: Bytes::new(),
+        reply: None,
+        headers: None,
+    });
+    if let Err(tokio::sync::mpsc::error::TrySendError::Full(command)) =
+        client.sender().try_send(command)
+    {
+        let sender = client.sender().clone();
+        tokio::task::spawn(async move {
+            let _ = sender.send(command).await;
+        });
     }
 }
 
@@ -118,7 +135,7 @@ pub struct Messages {
     context: Context,
     subscriber: Subscriber,
     config: Config,
-    heartbeat_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    heartbeat_sleep: HeartbeatTimer,
 }
 
 impl futures_util::Stream for Messages {
@@ -126,19 +143,12 @@ impl futures_util::Stream for Messages {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Self::Item>> {
         while let Poll::Ready(maybe_message) = self.subscriber.receiver.poll_recv(cx) {
-            self.heartbeat_sleep = None;
+            self.heartbeat_sleep.disarm();
             match maybe_message {
                 Some(message) => match message.status {
                     Some(StatusCode::IDLE_HEARTBEAT) => {
                         if let Some(subject) = message.reply {
-                            // TODO store pending_publish as a future and return errors from it
-                            let client = self.context.client.clone();
-                            tokio::task::spawn(async move {
-                                client
-                                    .publish(subject, Bytes::from_static(b""))
-                                    .await
-                                    .unwrap();
-                            });
+                            send_flow_control(self.context.client_ref(), subject);
                         }
 
                         continue;
@@ -158,7 +168,7 @@ impl futures_util::Stream for Messages {
         }
 
         let idle_heartbeat = self.config.idle_heartbeat;
-        if poll_missed_heartbeat(&mut self.heartbeat_sleep, idle_heartbeat, cx) {
+        if self.heartbeat_sleep.poll_missed(idle_heartbeat, cx) {
             return Poll::Ready(Some(Err(MessagesError::new(
                 MessagesErrorKind::MissingHeartbeat,
             ))));
@@ -501,7 +511,7 @@ impl Consumer<OrderedConfig> {
     pub async fn messages(self) -> Result<Ordered, StreamError> {
         let subscriber = self
             .context
-            .client
+            .client_ref()
             .subscribe(self.info.config.deliver_subject.clone().unwrap())
             .await
             .map_err(|err| StreamError::with_source(StreamErrorKind::Other, err))?;
@@ -509,7 +519,7 @@ impl Consumer<OrderedConfig> {
         let last_sequence = Arc::new(AtomicU64::new(0));
         let consumer_sequence = Arc::new(AtomicU64::new(0));
 
-        let state = self.context.client.state.clone();
+        let state = self.context.client_ref().subscribe_state();
         Ok(Ordered {
             context: self.context.clone(),
             consumer_name: self.info.name.clone(),
@@ -519,7 +529,7 @@ impl Consumer<OrderedConfig> {
             subscriber_future: None,
             stream_sequence: last_sequence,
             consumer_sequence,
-            heartbeat_sleep: None,
+            heartbeat_sleep: HeartbeatTimer::default(),
             idle_heartbeats: 0,
             state,
             last_known_state: State::Connected,
@@ -537,7 +547,7 @@ pub struct Ordered {
     subscriber_future: Option<BoxFuture<'static, Result<Subscriber, ConsumerRecreateError>>>,
     stream_sequence: Arc<AtomicU64>,
     consumer_sequence: Arc<AtomicU64>,
-    heartbeat_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    heartbeat_sleep: HeartbeatTimer,
     /// Idle heartbeats received while in sync with the current consumer.
     idle_heartbeats: u64,
     state: tokio::sync::watch::Receiver<State>,
@@ -600,13 +610,13 @@ impl futures_util::Stream for Ordered {
                             (Connected, Disconnected | Pending) => {
                                 debug!("Connection lost, marking subscriber as invalid");
                                 self.subscriber = None;
-                                self.heartbeat_sleep = None;
+                                self.heartbeat_sleep.disarm();
                             }
                             (Disconnected | Pending, Connected) => {
                                 debug!("Connection restored, triggering consumer recreation");
                                 self.subscriber = None;
                                 self.consumer_sequence.store(0, Ordering::Relaxed);
-                                self.heartbeat_sleep = None;
+                                self.heartbeat_sleep.disarm();
                             }
                             _ => {}
                         }
@@ -693,7 +703,7 @@ impl futures_util::Stream for Ordered {
                 match subscriber.receiver.poll_recv(cx) {
                     Poll::Ready(None) => return Poll::Ready(None),
                     Poll::Ready(Some(message)) => {
-                        self.heartbeat_sleep = None;
+                        self.heartbeat_sleep.disarm();
                         match message.status {
                             Some(StatusCode::IDLE_HEARTBEAT) => {
                                 debug!("received idle heartbeats");
@@ -715,7 +725,7 @@ impl futures_util::Stream for Ordered {
                                         if sequence != last_sequence {
                                             debug!("hearbeats sequence mismatch. got {}, expected {}, resetting consumer", sequence, last_sequence);
                                             self.subscriber = None;
-                                            self.heartbeat_sleep = None;
+                                            self.heartbeat_sleep.disarm();
                                         }
                                     }
                                 }
@@ -725,12 +735,9 @@ impl futures_util::Stream for Ordered {
                                     self.idle_heartbeats += 1;
                                 }
                                 // flow control.
-                                if let Some(subject) = message.reply.clone() {
+                                if let Some(subject) = message.reply {
                                     trace!("received flow control message");
-                                    let client = self.context.client.clone();
-                                    tokio::task::spawn(async move {
-                                        client.publish(subject, Bytes::from_static(b"")).await.ok();
-                                    });
+                                    send_flow_control(self.context.client_ref(), subject);
                                 }
                                 continue;
                             }
@@ -763,7 +770,7 @@ impl futures_util::Stream for Ordered {
                                     );
                                     self.subscriber = None;
                                     self.consumer_sequence.store(0, Ordering::Relaxed);
-                                    self.heartbeat_sleep = None;
+                                    self.heartbeat_sleep.disarm();
                                     continue;
                                 }
                                 self.stream_sequence
@@ -788,11 +795,7 @@ impl futures_util::Stream for Ordered {
                         // buffered messages. That matters because recreation resumes from the
                         // last *delivered* sequence (AckPolicy::None), and on capped/discarding
                         // streams the dropped messages might no longer be replayable.
-                        if poll_missed_heartbeat(
-                            &mut self.heartbeat_sleep,
-                            ORDERED_IDLE_HEARTBEAT,
-                            cx,
-                        ) {
+                        if self.heartbeat_sleep.poll_missed(ORDERED_IDLE_HEARTBEAT, cx) {
                             self.subscriber = None;
                             self.consumer_sequence.store(0, Ordering::Relaxed);
                             return Poll::Ready(Some(Err(OrderedError::new(
@@ -906,11 +909,11 @@ async fn recreate_consumer_and_subscription(
         .await
         .ok();
 
-    let delivery_subject = context.client.new_inbox();
+    let delivery_subject = context.client_ref().new_inbox();
     config.deliver_subject = delivery_subject;
 
     let subscriber = context
-        .client
+        .client_ref()
         .subscribe(config.deliver_subject.clone())
         .await
         .map_err(|err| {
