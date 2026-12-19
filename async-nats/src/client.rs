@@ -750,14 +750,12 @@ impl Client {
             let (sender, receiver) = oneshot::channel();
 
             let payload = request.payload.unwrap_or_default();
-            let respond = self.new_inbox().into();
             let headers = request.headers;
 
             self.sender
                 .send(Command::Request {
                     subject,
                     payload,
-                    respond,
                     headers,
                     sender,
                 })

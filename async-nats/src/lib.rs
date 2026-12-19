@@ -402,7 +402,6 @@ pub(crate) enum Command {
     Request {
         subject: Subject,
         payload: Bytes,
-        respond: Subject,
         headers: Option<HeaderMap>,
         sender: oneshot::Sender<Message>,
     },
@@ -463,22 +462,114 @@ struct Subscription {
     slow: bool,
 }
 
+const MULTIPLEXER_SWEEP_FLOOR: usize = 1024;
+const MULTIPLEXER_SHRINK_THRESHOLD: usize = 4096;
+
 #[derive(Debug)]
 struct Multiplexer {
     subject: Subject,
-    prefix: Subject,
-    senders: HashMap<String, oneshot::Sender<Message>>,
+    prefix: String,
+    next_counter: u64,
+    token_salt: u64,
+    sweep_at: usize,
+    senders: HashMap<u64, oneshot::Sender<Message>, foldhash::fast::RandomState>,
+}
+
+impl Multiplexer {
+    fn new(inbox_prefix: &str) -> Self {
+        let prefix = format!("{}.{}.", inbox_prefix, id_generator::next());
+        let subject = Subject::from(format!("{prefix}*"));
+        Self {
+            subject,
+            prefix,
+            next_counter: 1,
+            token_salt: rand::random(),
+            sweep_at: MULTIPLEXER_SWEEP_FLOOR,
+            senders: HashMap::with_hasher(foldhash::fast::RandomState::default()),
+        }
+    }
+
+    fn insert(&mut self, sender: oneshot::Sender<Message>) -> u64 {
+        if self.senders.len() >= self.sweep_at {
+            self.sweep_closed();
+        }
+        loop {
+            let counter = self.next_counter;
+            self.next_counter = self.next_counter.wrapping_add(1);
+            let token = mix_token(counter, self.token_salt);
+            if token != 0 && !self.senders.contains_key(&token) {
+                self.senders.insert(token, sender);
+                return token;
+            }
+        }
+    }
+
+    fn remove(&mut self, token: u64) -> Option<oneshot::Sender<Message>> {
+        let sender = self.senders.remove(&token);
+        if self.senders.is_empty() && self.senders.capacity() > MULTIPLEXER_SHRINK_THRESHOLD {
+            self.senders.shrink_to(MULTIPLEXER_SWEEP_FLOOR);
+            self.sweep_at = MULTIPLEXER_SWEEP_FLOOR;
+        }
+        sender
+    }
+
+    fn sweep_closed(&mut self) {
+        self.senders.retain(|_, tx| !tx.is_closed());
+        if self.senders.capacity() > MULTIPLEXER_SHRINK_THRESHOLD
+            && self.senders.len().saturating_mul(4) < self.senders.capacity()
+        {
+            self.senders.shrink_to(
+                self.senders
+                    .len()
+                    .saturating_mul(2)
+                    .max(MULTIPLEXER_SWEEP_FLOOR),
+            );
+        }
+        self.sweep_at = self
+            .senders
+            .len()
+            .saturating_mul(2)
+            .max(MULTIPLEXER_SWEEP_FLOOR);
+    }
+}
+
+/// Invertible 64-bit bijection (SplitMix64 finalizer) so sequential request counters
+/// produce unpredictable reply tokens without losing collision freedom.
+fn mix_token(counter: u64, salt: u64) -> u64 {
+    let mut x = counter.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ salt;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn parse_hex_u64(token: &str) -> Option<u64> {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    let mut value = 0u64;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u64,
+            b'a'..=b'f' => (b - b'a' + 10) as u64,
+            _ => return None,
+        };
+        value = (value << 4) | digit;
+    }
+    Some(value)
 }
 
 /// A connection handler which facilitates communication from channels to a single shared connection.
 pub(crate) struct ConnectionHandler {
     connection: Connection,
     connector: Connector,
-    subscriptions: HashMap<u64, Subscription>,
+    subscriptions: HashMap<u64, Subscription, foldhash::fast::RandomState>,
+    inbox_prefix: String,
     multiplexer: Option<Multiplexer>,
     pending_pings: usize,
     pings_sent: u64,
     pongs_received: u64,
+    deferred_slow_reports: u8,
     info_sender: tokio::sync::watch::Sender<Option<ServerInfo>>,
     ping_interval: Interval,
     should_reconnect: bool,
@@ -495,6 +586,7 @@ impl ConnectionHandler {
         connector: Connector,
         info_sender: tokio::sync::watch::Sender<Option<ServerInfo>>,
         ping_period: Duration,
+        inbox_prefix: String,
     ) -> ConnectionHandler {
         let mut ping_interval = interval(ping_period);
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -502,11 +594,13 @@ impl ConnectionHandler {
         ConnectionHandler {
             connection,
             connector,
-            subscriptions: HashMap::new(),
+            subscriptions: HashMap::with_hasher(foldhash::fast::RandomState::default()),
+            inbox_prefix,
             multiplexer: None,
             pending_pings: 0,
             pings_sent: 0,
             pongs_received: 0,
+            deferred_slow_reports: 0,
             info_sender,
             ping_interval,
             should_reconnect: false,
@@ -533,6 +627,10 @@ impl ConnectionHandler {
 
         impl ProcessFut<'_> {
             const RECV_CHUNK_SIZE: usize = 64;
+            const MAX_READS_PER_POLL: usize = 64;
+            const MAX_WRITE_CYCLES_PER_POLL: usize = 8;
+            const MAX_RECV_CHUNKS_PER_CYCLE: usize = 16;
+            const MAX_DEFERRED_SLOW_REPORTS: u8 = 16;
 
             #[cold]
             fn ping(&mut self) -> Poll<ExitReason> {
@@ -575,16 +673,28 @@ impl ConnectionHandler {
                 // get a `Poll::Pending`. With a sane interval delay, this means that the loop
                 // breaks at the second iteration.
                 while self.handler.ping_interval.poll_tick(cx).is_ready() {
+                    self.handler.deferred_slow_reports = 0;
+                    self.handler.report_slow_consumers();
+                    if let Some(multiplexer) = self.handler.multiplexer.as_mut() {
+                        multiplexer.sweep_closed();
+                    }
                     if let Poll::Ready(exit) = self.ping() {
                         return Poll::Ready(exit);
                     }
                 }
 
+                let mut read_budget_hit = false;
+                let mut reads = 0usize;
                 loop {
+                    if reads >= Self::MAX_READS_PER_POLL {
+                        read_budget_hit = true;
+                        break;
+                    }
                     match self.handler.connection.poll_read_op(cx) {
                         Poll::Pending => break,
                         Poll::Ready(Ok(Some(server_op))) => {
                             self.handler.handle_server_op(server_op);
+                            reads += 1;
                         }
                         Poll::Ready(Ok(None)) => {
                             return Poll::Ready(ExitReason::Disconnected(None))
@@ -595,7 +705,17 @@ impl ConnectionHandler {
                     }
                 }
 
-                self.handler.report_slow_consumers();
+                if !read_budget_hit {
+                    self.handler.deferred_slow_reports = 0;
+                    self.handler.report_slow_consumers();
+                } else {
+                    self.handler.deferred_slow_reports =
+                        self.handler.deferred_slow_reports.saturating_add(1);
+                    if self.handler.deferred_slow_reports >= Self::MAX_DEFERRED_SLOW_REPORTS {
+                        self.handler.deferred_slow_reports = 0;
+                        self.handler.report_slow_consumers();
+                    }
+                }
 
                 // WARNING: after the following loop `handle_command`,
                 // or other functions which call `enqueue_write_op`,
@@ -603,8 +723,19 @@ impl ConnectionHandler {
                 // trigger a call to `poll_write`
 
                 let mut made_progress = true;
+                let mut write_cycles = 0usize;
+                let mut write_budget_hit = false;
                 loop {
+                    if write_cycles >= Self::MAX_WRITE_CYCLES_PER_POLL {
+                        write_budget_hit = true;
+                        break;
+                    }
+                    let mut recv_chunks = 0usize;
                     while !self.handler.connection.is_write_buf_full() {
+                        if recv_chunks >= Self::MAX_RECV_CHUNKS_PER_CYCLE {
+                            write_budget_hit = true;
+                            break;
+                        }
                         debug_assert!(self.recv_buf.is_empty());
 
                         let Self {
@@ -616,6 +747,7 @@ impl ConnectionHandler {
                             Poll::Pending => break,
                             Poll::Ready(1..) => {
                                 made_progress = true;
+                                recv_chunks += 1;
 
                                 for cmd in recv_buf.drain(..) {
                                     handler.handle_command(cmd);
@@ -647,6 +779,10 @@ impl ConnectionHandler {
                         }
                         Poll::Ready(Ok(())) => {
                             // Write buffer is empty
+                            write_cycles += 1;
+                            if write_budget_hit {
+                                break;
+                            }
                             continue;
                         }
                         Poll::Ready(Err(err)) => {
@@ -678,6 +814,10 @@ impl ConnectionHandler {
 
                 if mem::take(&mut self.handler.should_reconnect) {
                     return Poll::Ready(ExitReason::ReconnectRequested);
+                }
+
+                if read_budget_hit || write_budget_hit {
+                    cx.waker().wake_by_ref();
                 }
 
                 Poll::Pending
@@ -731,8 +871,6 @@ impl ConnectionHandler {
     }
 
     fn handle_server_op(&mut self, server_op: ServerOp) {
-        self.ping_interval.reset();
-
         match server_op {
             ServerOp::Ping => {
                 debug!("received PING");
@@ -810,12 +948,12 @@ impl ConnectionHandler {
                 } else if sid == MULTIPLEXER_SID {
                     debug!("received message for multiplexer");
                     if let Some(multiplexer) = self.multiplexer.as_mut() {
-                        let maybe_token =
-                            subject.strip_prefix(multiplexer.prefix.as_ref()).to_owned();
-
-                        if let Some(token) = maybe_token {
-                            if let Some(sender) = multiplexer.senders.remove(token) {
-                                debug!("forwarding message to request with token {}", token);
+                        if let Some(token) = subject
+                            .strip_prefix(multiplexer.prefix.as_str())
+                            .and_then(parse_hex_u64)
+                        {
+                            if let Some(sender) = multiplexer.remove(token) {
+                                debug!("forwarding message to request with token {:x}", token);
                                 let message = Message {
                                     subject,
                                     reply,
@@ -938,43 +1076,34 @@ impl ConnectionHandler {
             Command::Request {
                 subject,
                 payload,
-                respond,
                 headers,
                 sender,
             } => {
-                let (prefix, token) = respond.rsplit_once('.').expect("malformed request subject");
-
                 let multiplexer = if let Some(multiplexer) = self.multiplexer.as_mut() {
                     multiplexer
                 } else {
-                    let prefix = Subject::from(format!("{}.{}.", prefix, id_generator::next()));
-                    let subject = Subject::from(format!("{prefix}*"));
+                    let multiplexer = Multiplexer::new(&self.inbox_prefix);
 
                     self.connection.enqueue_write_op(&ClientOp::Subscribe {
                         sid: MULTIPLEXER_SID,
-                        subject: subject.clone(),
+                        subject: multiplexer.subject.clone(),
                         queue_group: None,
                     });
 
-                    self.multiplexer.insert(Multiplexer {
-                        subject,
-                        prefix,
-                        senders: HashMap::new(),
-                    })
+                    self.multiplexer.insert(multiplexer)
                 };
                 self.connector
                     .connect_stats
                     .out_messages
                     .add(1, Ordering::Relaxed);
 
-                multiplexer.senders.insert(token.to_owned(), sender);
+                let token = multiplexer.insert(sender);
 
-                let respond: Subject = format!("{}{}", multiplexer.prefix, token).into();
-
-                self.connection.enqueue_publish(
+                self.connection.enqueue_publish_with_reply_token(
                     &subject,
                     payload,
-                    Some(&respond),
+                    &multiplexer.prefix,
+                    token,
                     headers.as_ref(),
                 );
             }
@@ -1054,6 +1183,7 @@ impl ConnectionHandler {
         self.pending_pings = 0;
         self.pings_sent = 0;
         self.pongs_received = 0;
+        self.deferred_slow_reports = 0;
         self.connector.events_tx.try_send(Event::Disconnected).ok();
         self.connector.state_tx.send(State::Disconnected).ok();
 
@@ -1063,6 +1193,7 @@ impl ConnectionHandler {
     async fn handle_reconnect(&mut self) -> Result<(), ConnectError> {
         let (info, connection) = self.connector.connect().await?;
         self.connection = connection;
+        self.ping_interval.reset();
         let _ = self.info_sender.send(Some(info));
 
         self.subscriptions
@@ -1083,7 +1214,8 @@ impl ConnectionHandler {
             }
         }
 
-        if let Some(multiplexer) = &self.multiplexer {
+        if let Some(multiplexer) = self.multiplexer.as_mut() {
+            multiplexer.sweep_closed();
             self.connection.enqueue_write_op(&ClientOp::Subscribe {
                 sid: MULTIPLEXER_SID,
                 subject: multiplexer.subject.to_owned(),
@@ -1164,6 +1296,7 @@ pub async fn connect_with_options<A: ToServerAddrs>(
     let (info_sender, info_watcher) = tokio::sync::watch::channel(info.clone());
     let (sender, mut receiver) = mpsc::channel(options.sender_capacity);
 
+    let inbox_prefix = options.inbox_prefix.clone();
     let client = Client::new(
         info_watcher,
         state_rx,
@@ -1201,8 +1334,13 @@ pub async fn connect_with_options<A: ToServerAddrs>(
             connection = Some(connection_ok);
         }
         let connection = connection.unwrap();
-        let mut connection_handler =
-            ConnectionHandler::new(connection, connector, info_sender, ping_period);
+        let mut connection_handler = ConnectionHandler::new(
+            connection,
+            connector,
+            info_sender,
+            ping_period,
+            inbox_prefix,
+        );
         connection_handler.process(&mut receiver).await
     });
 
@@ -2205,5 +2343,57 @@ mod tests {
         drop(subscriber);
 
         tokio::task::yield_now().await;
+    }
+
+    #[test]
+    fn parse_hex_u64_validates_lowercase_hex_tokens() {
+        assert_eq!(parse_hex_u64("0"), Some(0));
+        assert_eq!(parse_hex_u64("1"), Some(1));
+        assert_eq!(parse_hex_u64("deadbeef"), Some(0xdeadbeef));
+        assert_eq!(parse_hex_u64("ffffffffffffffff"), Some(u64::MAX));
+        assert_eq!(parse_hex_u64(""), None);
+        assert_eq!(parse_hex_u64("00"), None);
+        assert_eq!(parse_hex_u64("01"), None);
+        assert_eq!(parse_hex_u64("+1"), None);
+        assert_eq!(parse_hex_u64("DEADBEEF"), None);
+        assert_eq!(parse_hex_u64("10000000000000000"), None);
+    }
+
+    #[test]
+    fn multiplexer_sweeps_cancelled_requests_and_shrinks_after_burst() {
+        let mut mux = Multiplexer::new("_INBOX");
+        assert!(mux.subject.starts_with("_INBOX."));
+        assert!(mux.subject.ends_with(".*"));
+
+        // Cancelled requests are swept when crossing sweep_at so senders never grow unbounded.
+        for _ in 0..5_000 {
+            let (tx, rx) = oneshot::channel();
+            drop(rx);
+            mux.insert(tx);
+        }
+        assert!(
+            mux.senders.len() <= MULTIPLEXER_SWEEP_FLOOR,
+            "cancelled senders leaked: {}",
+            mux.senders.len()
+        );
+
+        // Live burst of 5,000 followed by completion shrinks idle table capacity.
+        let mut live = Vec::with_capacity(5_000);
+        for _ in 0..5_000 {
+            let (tx, rx) = oneshot::channel();
+            let token = mux.insert(tx);
+            live.push((token, rx));
+        }
+        assert_eq!(mux.senders.len(), 5_000);
+        assert!(mux.senders.capacity() > MULTIPLEXER_SHRINK_THRESHOLD);
+        for (token, _rx) in live {
+            assert!(mux.remove(token).is_some());
+        }
+        assert!(mux.senders.is_empty());
+        assert!(
+            mux.senders.capacity() <= MULTIPLEXER_SHRINK_THRESHOLD,
+            "idle multiplexer did not shrink: {}",
+            mux.senders.capacity()
+        );
     }
 }

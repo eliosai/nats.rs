@@ -26,7 +26,15 @@
 #[cfg(feature = "nuid")]
 #[inline]
 pub(crate) fn next() -> String {
-    nuid::next().to_string()
+    use std::cell::RefCell;
+
+    thread_local! {
+        static NUID: RefCell<nuid::NUID> = const { RefCell::new(nuid::NUID::new()) };
+    }
+
+    NUID.with(|generator| generator.borrow_mut().next())
+        .as_str()
+        .to_owned()
 }
 
 /// Generate a unique ID string using rand-based alphanumeric generation.
@@ -74,5 +82,12 @@ mod tests {
     fn test_next_alphanumeric() {
         let id = next();
         assert!(id.chars().all(|c| c.is_alphanumeric()));
+    }
+
+    #[test]
+    fn test_next_unique_across_threads() {
+        let a = std::thread::spawn(next).join().unwrap();
+        let b = std::thread::spawn(next).join().unwrap();
+        assert_ne!(a, b);
     }
 }
