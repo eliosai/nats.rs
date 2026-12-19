@@ -694,6 +694,37 @@ impl Connection {
         respond: Option<&Subject>,
         headers: Option<&HeaderMap>,
     ) {
+        self.enqueue_publish_target(subject, payload, respond.map(ReplyTarget::Subject), headers);
+    }
+
+    /// Writes one PUB or HPUB whose reply subject is `reply_prefix` followed by a hex token,
+    /// formatting directly into the write buffer without allocating a reply `Subject`.
+    pub(crate) fn enqueue_publish_with_reply_token(
+        &mut self,
+        subject: &Subject,
+        payload: Bytes,
+        reply_prefix: &str,
+        reply_token: u64,
+        headers: Option<&HeaderMap>,
+    ) {
+        self.enqueue_publish_target(
+            subject,
+            payload,
+            Some(ReplyTarget::Token {
+                prefix: reply_prefix,
+                token: reply_token,
+            }),
+            headers,
+        );
+    }
+
+    fn enqueue_publish_target(
+        &mut self,
+        subject: &Subject,
+        payload: Bytes,
+        respond: Option<ReplyTarget<'_>>,
+        headers: Option<&HeaderMap>,
+    ) {
         let before = self.flattened_writes.len();
         // The operation line and the headers go straight into the flattened tail,
         // which always follows every queued buffer, so order holds.
@@ -1173,6 +1204,27 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ReplyTarget<'a> {
+    Subject(&'a Subject),
+    Token { prefix: &'a str, token: u64 },
+}
+
+fn write_hex_u64(buf: &mut BytesMut, mut value: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut tmp = [0u8; 16];
+    let mut pos = tmp.len();
+    loop {
+        pos -= 1;
+        tmp[pos] = HEX[(value & 0xf) as usize];
+        value >>= 4;
+        if value == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&tmp[pos..]);
+}
+
 /// Encodes one publish operation, payload included, exactly as
 /// [`Connection::enqueue_publish`] writes it.
 pub(crate) fn encode_publish(
@@ -1182,7 +1234,13 @@ pub(crate) fn encode_publish(
     respond: Option<&Subject>,
     headers: Option<&HeaderMap>,
 ) {
-    encode_head(buf, subject, payload.len(), respond, headers);
+    encode_head(
+        buf,
+        subject,
+        payload.len(),
+        respond.map(ReplyTarget::Subject),
+        headers,
+    );
     buf.extend_from_slice(payload);
     buf.extend_from_slice(b"\r\n");
 }
@@ -1192,7 +1250,7 @@ fn encode_head(
     buf: &mut BytesMut,
     subject: &Subject,
     payload_len: usize,
-    respond: Option<&Subject>,
+    respond: Option<ReplyTarget<'_>>,
     headers: Option<&HeaderMap>,
 ) -> &'static str {
     let headers = headers.filter(|headers| !headers.is_empty());
@@ -1202,7 +1260,13 @@ fn encode_head(
     buf.extend_from_slice(subject.as_str().as_bytes());
     buf.extend_from_slice(b" ");
     if let Some(respond) = respond {
-        buf.extend_from_slice(respond.as_str().as_bytes());
+        match respond {
+            ReplyTarget::Subject(subject) => buf.extend_from_slice(subject.as_str().as_bytes()),
+            ReplyTarget::Token { prefix, token } => {
+                buf.extend_from_slice(prefix.as_bytes());
+                write_hex_u64(buf, token);
+            }
+        }
         buf.extend_from_slice(b" ");
     }
     match headers {
@@ -2258,5 +2322,28 @@ mod write_op {
         );
         drop(connection);
         assert!(reader.await.unwrap() > super::SOFT_WRITE_BUF_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn publish_with_reply_token_encodes_hex_subject() {
+        let (stream, server) = io::duplex(256);
+        let mut connection = Connection::new(Box::new(stream), 0, Arc::new(Statistics::default()));
+        let subject = Subject::from("SVC.CALL");
+        connection.enqueue_publish_with_reply_token(
+            &subject,
+            bytes::Bytes::from_static(b"hi"),
+            "_INBOX.abc.",
+            0x1a2b,
+            None,
+        );
+        connection
+            .easy_write_and_flush(std::iter::empty())
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(server);
+        let mut buffer = String::new();
+        reader.read_line(&mut buffer).await.unwrap();
+        reader.read_line(&mut buffer).await.unwrap();
+        assert_eq!(buffer, "PUB SVC.CALL _INBOX.abc.1a2b 2\r\nhi\r\n");
     }
 }

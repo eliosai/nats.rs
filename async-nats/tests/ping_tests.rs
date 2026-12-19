@@ -67,4 +67,41 @@ mod ping {
         assert_eq!(peer.until_ping().await, [Op::Unsub("2".into())]);
         assert_eq!(timeout(WAIT, peer.op()).await.unwrap(), Some(Op::Ping));
     }
+
+    #[tokio::test]
+    async fn pong_does_not_double_the_ping_interval() {
+        let interval = Duration::from_millis(80);
+        let (url, mut peers) = server().await;
+        let _client = ConnectOptions::new()
+            .ping_interval(interval)
+            .connect(&url)
+            .await
+            .unwrap();
+        let mut peer = accepted(&mut peers).await;
+
+        // After answering the initial keepalive PING with PONG, the next PING must arrive
+        // at ~1 * interval (not 2 * interval), and silence must disconnect within ~3 * interval.
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            timeout(Duration::from_millis(140), peer.op())
+                .await
+                .expect("second keepalive PING arrived after 1 * ping_interval"),
+            Some(Op::Ping)
+        );
+        let mut pings = 1;
+        while let Some(op) = timeout(Duration::from_millis(300), peer.op())
+            .await
+            .expect("client disconnected after unanswered pings")
+        {
+            assert_eq!(op, Op::Ping);
+            pings += 1;
+        }
+        assert_eq!(pings, 2);
+        assert!(
+            start.elapsed() < interval * 4,
+            "disconnect took {:?}, expected ~3 * {:?}",
+            start.elapsed(),
+            interval
+        );
+    }
 }

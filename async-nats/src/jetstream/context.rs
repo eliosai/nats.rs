@@ -577,15 +577,12 @@ impl Context {
 
         let (sender, receiver) = oneshot::channel();
 
-        let respond = self.client.new_inbox().into();
-
         let send_fut = self
             .client
             .sender
             .send(Command::Request {
                 subject,
                 payload: publish.payload,
-                respond,
                 headers: publish.headers,
                 sender,
             })
