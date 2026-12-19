@@ -159,7 +159,7 @@ pub(crate) struct ConnectorOptions {
     pub(crate) name: Option<String>,
     pub(crate) ignore_discovered_servers: bool,
     pub(crate) retain_servers_order: bool,
-    pub(crate) read_buffer_capacity: u16,
+    pub(crate) read_buffer_capacity: usize,
     pub(crate) reconnect_delay_callback: Arc<dyn Fn(usize) -> Duration + Send + Sync + 'static>,
     pub(crate) auth_callback: Option<CallbackArg1<Vec<u8>, Result<Auth, AuthError>>>,
     pub(crate) max_reconnects: Option<usize>,
@@ -1261,11 +1261,15 @@ impl Connector {
                     .map_err(|err| ConnectError::with_source(crate::ConnectErrorKind::Io, err))?;
 
                 let con = WebSocketAdapter::new(ws.0);
-                Connection::new(Box::new(con), 0, self.connect_stats.clone())
+                Connection::new(
+                    Box::new(con),
+                    self.options.read_buffer_capacity,
+                    self.connect_stats.clone(),
+                )
             }
             _ => Connection::new(
                 Box::new(tcp_stream),
-                self.options.read_buffer_capacity.into(),
+                self.options.read_buffer_capacity,
                 self.connect_stats.clone(),
             ),
         };
@@ -1277,7 +1281,7 @@ impl Connector {
 
             Ok::<Connection, ConnectError>(Connection::new(
                 Box::new(tls_stream),
-                0,
+                self.options.read_buffer_capacity,
                 self.connect_stats.clone(),
             ))
         };

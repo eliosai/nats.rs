@@ -132,6 +132,16 @@ impl HeaderMap {
         HeaderMap::default()
     }
 
+    /// Create an empty `HeaderMap` with at least the specified capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        HeaderMap {
+            inner: HashMap::with_capacity_and_hasher(
+                capacity,
+                foldhash::fast::RandomState::default(),
+            ),
+        }
+    }
+
     /// Returns true if the map contains no elements.
     ///
     /// # Examples

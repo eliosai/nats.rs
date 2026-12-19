@@ -89,7 +89,7 @@ pub struct ConnectOptions {
     pub(crate) retry_on_initial_connect: bool,
     pub(crate) ignore_discovered_servers: bool,
     pub(crate) retain_servers_order: bool,
-    pub(crate) read_buffer_capacity: u16,
+    pub(crate) read_buffer_capacity: usize,
     pub(crate) reconnect_delay_callback: Arc<dyn Fn(usize) -> Duration + Send + Sync + 'static>,
     pub(crate) auth_callback: Option<CallbackArg1<Vec<u8>, Result<Auth, AuthError>>>,
     pub(crate) skip_subject_validation: bool,
@@ -151,7 +151,7 @@ impl Default for ConnectOptions {
             retry_on_initial_connect: false,
             ignore_discovered_servers: false,
             retain_servers_order: false,
-            read_buffer_capacity: 65535,
+            read_buffer_capacity: 65536,
             reconnect_delay_callback: Arc::new(|attempts| {
                 connector::reconnect_delay_callback_default(attempts)
             }),
@@ -1147,6 +1147,12 @@ impl ConnectOptions {
     /// # }
     /// ```
     pub fn read_buffer_capacity(mut self, size: u16) -> ConnectOptions {
+        self.read_buffer_capacity = size.into();
+        self
+    }
+
+    /// Sets the initial capacity of the read buffer in bytes, allowing sizes beyond 64 KiB.
+    pub fn read_buffer_capacity_bytes(mut self, size: usize) -> ConnectOptions {
         self.read_buffer_capacity = size;
         self
     }
