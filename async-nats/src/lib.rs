@@ -398,7 +398,6 @@ pub(crate) enum Command {
     PublishBatch {
         wire: Bytes,
         messages: u64,
-        bytes: u64,
     },
     Request {
         subject: Subject,
@@ -533,7 +532,7 @@ impl ConnectionHandler {
         }
 
         impl ProcessFut<'_> {
-            const RECV_CHUNK_SIZE: usize = 16;
+            const RECV_CHUNK_SIZE: usize = 64;
 
             #[cold]
             fn ping(&mut self) -> Poll<ExitReason> {
@@ -861,19 +860,6 @@ impl ConnectionHandler {
             .out_messages
             .add(1, Ordering::Relaxed);
 
-        let header_len = headers
-            .as_ref()
-            .map(|headers| headers.len())
-            .unwrap_or_default();
-
-        self.connector.connect_stats.out_bytes.add(
-            (payload.len()
-                + respond.as_ref().map_or_else(|| 0, |r| r.len())
-                + subject.len()
-                + header_len) as u64,
-            Ordering::Relaxed,
-        );
-
         self.connection
             .enqueue_publish(&subject, payload, respond.as_ref(), headers.as_ref());
     }
@@ -995,14 +981,11 @@ impl ConnectionHandler {
 
             Command::Publish(message) => self.publish(message),
 
-            Command::PublishBatch {
-                wire,
-                messages,
-                bytes,
-            } => {
-                let stats = &self.connector.connect_stats;
-                stats.out_messages.add(messages, Ordering::Relaxed);
-                stats.out_bytes.add(bytes, Ordering::Relaxed);
+            Command::PublishBatch { wire, messages } => {
+                self.connector
+                    .connect_stats
+                    .out_messages
+                    .add(messages, Ordering::Relaxed);
                 self.connection.write_encoded(wire);
             }
 

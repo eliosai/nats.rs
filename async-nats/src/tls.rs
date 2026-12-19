@@ -58,10 +58,16 @@ pub(crate) async fn load_key(path: PathBuf) -> io::Result<PrivateKeyDer<'static>
 }
 
 pub(crate) async fn config_tls(options: &ConnectorOptions) -> io::Result<ClientConfig> {
+    if let Some(config) = &options.tls_client_config {
+        return Ok(config.to_owned());
+    }
+
     let mut root_store = RootCertStore::empty();
     // load native system certs only if user did not specify them.
-    if options.tls_client_config.is_some() || options.certificates.is_empty() {
-        let certs_result = rustls_native_certs::load_native_certs();
+    if options.certificates.is_empty() {
+        let certs_result = tokio::task::spawn_blocking(rustls_native_certs::load_native_certs)
+            .await
+            .map_err(|err| io::Error::other(format!("could not load platform certs: {err}")))?;
         if !certs_result.errors.is_empty() {
             let errors = certs_result
                 .errors
@@ -76,46 +82,37 @@ pub(crate) async fn config_tls(options: &ConnectorOptions) -> io::Result<ClientC
         root_store.add_parsable_certificates(certs_result.certs);
     }
 
-    // use provided ClientConfig or built it from options.
-    let tls_config = {
-        if let Some(config) = &options.tls_client_config {
-            Ok(config.to_owned())
+    // Build ClientConfig from options.
+    // Include user-provided certificates.
+    for cafile in &options.certificates {
+        let trust_anchors = load_certs(cafile.to_owned())
+            .await?
+            .into_iter()
+            .map(|cert| rustls_webpki::anchor_from_trusted_cert(&cert).map(|ta| ta.to_owned()))
+            .collect::<Result<Vec<_>, rustls_webpki::Error>>()
+            .map_err(|err| {
+                io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("could not load certs: {err}"),
+                )
+            })?;
+        root_store.extend(trust_anchors);
+    }
+    let builder = builder()?.with_root_certificates(root_store);
+    if let Some(cert) = options.client_cert.clone() {
+        if let Some(key) = options.client_key.clone() {
+            let key = tls::load_key(key).await?;
+            let cert = tls::load_certs(cert).await?;
+            builder
+                .with_client_auth_cert(cert, key)
+                .map_err(|_| io::Error::other("could not add certificate or key"))
         } else {
-            // Include user-provided certificates.
-            for cafile in &options.certificates {
-                let trust_anchors = load_certs(cafile.to_owned())
-                    .await?
-                    .into_iter()
-                    .map(|cert| {
-                        rustls_webpki::anchor_from_trusted_cert(&cert).map(|ta| ta.to_owned())
-                    })
-                    .collect::<Result<Vec<_>, rustls_webpki::Error>>()
-                    .map_err(|err| {
-                        io::Error::new(
-                            ErrorKind::InvalidInput,
-                            format!("could not load certs: {err}"),
-                        )
-                    })?;
-                root_store.extend(trust_anchors);
-            }
-            let builder = builder()?.with_root_certificates(root_store);
-            if let Some(cert) = options.client_cert.clone() {
-                if let Some(key) = options.client_key.clone() {
-                    let key = tls::load_key(key).await?;
-                    let cert = tls::load_certs(cert).await?;
-                    builder
-                        .with_client_auth_cert(cert, key)
-                        .map_err(|_| io::Error::other("could not add certificate or key"))
-                } else {
-                    Err(io::Error::other("found certificate, but no key"))
-                }
-            } else {
-                // if there are no client certs provided, connect with just TLS.
-                Ok(builder.with_no_client_auth())
-            }
+            Err(io::Error::other("found certificate, but no key"))
         }
-    }?;
-    Ok(tls_config)
+    } else {
+        // if there are no client certs provided, connect with just TLS.
+        Ok(builder.with_no_client_auth())
+    }
 }
 
 /// Starts a client config on the process default provider, or on the one this crate's

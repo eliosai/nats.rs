@@ -31,7 +31,7 @@ use {
     tokio_websockets::WebSocketStream,
 };
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite};
 use tracing::trace;
 
@@ -48,6 +48,25 @@ const SOFT_WRITE_BUF_LIMIT: usize = 512 * 1024;
 const WRITE_FLATTEN_THRESHOLD: usize = 4096;
 /// How many buffers to write in a single vectored write call.
 const WRITE_VECTORED_CHUNKS: usize = 64;
+/// Minimum read buffer target so callers passing `0` never collapse to 64-byte reads.
+const MIN_READ_BUF_CAPACITY: usize = 4096;
+/// Payloads at or above this size stream into a dedicated exact-sized `BytesMut`
+/// outside `read_buf` so multi-MiB frames never trigger doubling reallocs or slab pinning.
+const LARGE_PAYLOAD_THRESHOLD: usize = 64 * 1024;
+/// Initial capacity of `flattened_writes` so `split().freeze()` never snaps back to 64 B.
+const FLATTENED_WRITES_CAPACITY: usize = 64 * 1024;
+
+struct PendingFrame {
+    sid: u64,
+    length: usize,
+    reply: Option<Subject>,
+    subject: Subject,
+    headers: Option<HeaderMap>,
+    status: Option<StatusCode>,
+    description: Option<String>,
+    payload: Vec<u8>,
+    payload_len: usize,
+}
 
 /// Supertrait enabling trait object for containing both TLS and non TLS `TcpStream` connection.
 pub(crate) trait AsyncReadWrite: AsyncWrite + AsyncRead + Send + Unpin {}
@@ -87,6 +106,8 @@ impl Display for State {
 pub(crate) struct Connection {
     pub(crate) stream: Box<dyn AsyncReadWrite>,
     read_buf: BytesMut,
+    read_buffer_capacity: usize,
+    pending_frame: Option<PendingFrame>,
     write_buf: VecDeque<Bytes>,
     write_buf_len: usize,
     flattened_writes: BytesMut,
@@ -102,12 +123,15 @@ impl Connection {
         read_buffer_capacity: usize,
         statistics: Arc<Statistics>,
     ) -> Self {
+        let read_buffer_capacity = read_buffer_capacity.max(MIN_READ_BUF_CAPACITY);
         Self {
             stream,
             read_buf: BytesMut::with_capacity(read_buffer_capacity),
+            read_buffer_capacity,
+            pending_frame: None,
             write_buf: VecDeque::new(),
             write_buf_len: 0,
-            flattened_writes: BytesMut::new(),
+            flattened_writes: BytesMut::with_capacity(FLATTENED_WRITES_CAPACITY),
             can_flush: false,
             statistics,
         }
@@ -217,13 +241,39 @@ impl Connection {
 
             // Return early without advancing if there is not enough data read the entire
             // message
-            let message_len = payload_len.checked_add(len + 4).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "number of bytes after MSG is too large",
-                )
-            })?;
+            let message_len = payload_len
+                .checked_add(len + 4)
+                .filter(|&total| total <= isize::MAX as usize)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "number of bytes after MSG is too large",
+                    )
+                })?;
             if message_len > self.read_buf.remaining() {
+                if payload_len >= LARGE_PAYLOAD_THRESHOLD {
+                    let length = payload_len
+                        + reply_to.as_ref().map(|reply| reply.len()).unwrap_or(0)
+                        + subject.len();
+                    let subject = Subject::from(subject);
+                    let reply = reply_to.map(Subject::from);
+                    self.install_pending_frame(
+                        sid,
+                        length,
+                        reply,
+                        subject,
+                        None,
+                        None,
+                        None,
+                        payload_len,
+                        len + 2,
+                    )?;
+                } else {
+                    let need = message_len
+                        .saturating_sub(self.read_buf.len())
+                        .min(LARGE_PAYLOAD_THRESHOLD);
+                    self.read_buf.reserve(need);
+                }
                 return Ok(None);
             }
 
@@ -292,9 +342,6 @@ impl Connection {
                 }
             };
 
-            // Convert the slice into a subject
-            let subject = Subject::from(subject);
-
             // Parse the subject ID.
             let sid = sid.parse::<u64>().map_err(|_| {
                 io::Error::new(
@@ -303,10 +350,7 @@ impl Connection {
                 )
             })?;
 
-            // Convert the slice into a subject.
-            let reply = reply_to.map(Subject::from);
-
-            // Parse the number of payload bytes.
+            // Parse the number of header bytes.
             let header_len = header_len.parse::<usize>().map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -315,7 +359,7 @@ impl Connection {
                 )
             })?;
 
-            // Parse the number of payload bytes.
+            // Parse the number of total bytes.
             let total_len = total_len.parse::<usize>().map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -331,95 +375,69 @@ impl Connection {
                 ));
             }
 
-            let message_len = total_len.checked_add(len + 4).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "number of bytes after HMSG is too large",
-                )
-            })?;
-            if message_len > self.read_buf.remaining() {
-                return Ok(None);
-            }
-
-            self.read_buf.advance(len + 2);
-            let header = self.read_buf.split_to(header_len).freeze();
-            let payload = self.read_buf.split_to(total_len - header_len).freeze();
-            self.read_buf.advance(2);
-
-            let mut lines = lines(std::str::from_utf8(&header).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "header isn't valid utf-8")
-            })?)
-            .peekable();
-            let version_line = lines.next().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "no header version line found")
-            })?;
-
-            let version_line_suffix = version_line
-                .strip_prefix("NATS/1.0")
-                .map(str::trim)
+            let payload_len = total_len - header_len;
+            let message_len = total_len
+                .checked_add(len + 4)
+                .filter(|&total| total <= isize::MAX as usize)
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "header version line does not begin with `NATS/1.0`",
+                        "number of bytes after HMSG is too large",
                     )
                 })?;
-
-            let (status, description) = version_line_suffix
-                .split_once(' ')
-                .map(|(status, description)| (status.trim(), description.trim()))
-                .unwrap_or((version_line_suffix, ""));
-            let status = if !status.is_empty() {
-                Some(
-                    status
-                        .parse::<StatusCode>()
-                        .map_err(|_| std::io::Error::other("could not parse status parameter"))?,
-                )
-            } else {
-                None
-            };
-            let description = if !description.is_empty() {
-                Some(description.to_owned())
-            } else {
-                None
-            };
-
-            let mut headers = HeaderMap::new();
-            while let Some(line) = lines.next() {
-                if line.is_empty() {
-                    continue;
+            if message_len > self.read_buf.remaining() {
+                if payload_len >= LARGE_PAYLOAD_THRESHOLD {
+                    let header_end = len + 2 + header_len;
+                    if self.read_buf.remaining() < header_end {
+                        let need = header_end
+                            .saturating_sub(self.read_buf.len())
+                            .min(LARGE_PAYLOAD_THRESHOLD);
+                        self.read_buf.reserve(need);
+                        return Ok(None);
+                    }
+                    let subject = Subject::from(subject);
+                    let reply = reply_to.map(Subject::from);
+                    let length =
+                        reply.as_ref().map_or(0, |reply| reply.len()) + subject.len() + total_len;
+                    // Copy the small header block into its own standalone buffer so shared
+                    // HeaderName/HeaderValue slices never pin read_buf or a multi-MiB slab.
+                    let header = Bytes::copy_from_slice(&self.read_buf[len + 2..header_end]);
+                    let (status, description, headers) = parse_hmsg_headers(&header)?;
+                    self.install_pending_frame(
+                        sid,
+                        length,
+                        reply,
+                        subject,
+                        Some(headers),
+                        status,
+                        description,
+                        payload_len,
+                        header_end,
+                    )?;
+                } else {
+                    let need = message_len
+                        .saturating_sub(self.read_buf.len())
+                        .min(LARGE_PAYLOAD_THRESHOLD);
+                    self.read_buf.reserve(need);
                 }
-
-                let colon = memchr::memchr(b':', line.as_bytes());
-                let (name, value) =
-                    colon
-                        .map(|at| (&line[..at], &line[at + 1..]))
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "no header version line found",
-                            )
-                        })?;
-
-                let name = HeaderName::shared(&header, name)
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-
-                // A value on one line shares the header bytes; one split over several lines is joined
-                let value = value.trim_start();
-                if !lines
-                    .peek()
-                    .is_some_and(|s| s.starts_with(char::is_whitespace))
-                {
-                    headers.append(name, HeaderValue::shared(&header, value.trim_end()));
-                    continue;
-                }
-                let mut value = value.to_owned();
-                while let Some(v) = lines.next_if(|s| s.starts_with(char::is_whitespace)) {
-                    value.push_str(v);
-                }
-                value.truncate(value.trim_end().len());
-
-                headers.append(name, value.into_header_value());
+                return Ok(None);
             }
+
+            let subject = Subject::from(subject);
+            let reply = reply_to.map(Subject::from);
+
+            self.read_buf.advance(len + 2);
+            let header = if payload_len >= LARGE_PAYLOAD_THRESHOLD {
+                let copy = Bytes::copy_from_slice(&self.read_buf[..header_len]);
+                self.read_buf.advance(header_len);
+                copy
+            } else {
+                self.read_buf.split_to(header_len).freeze()
+            };
+            let payload = self.read_buf.split_to(payload_len).freeze();
+            self.read_buf.advance(2);
+
+            let (status, description, headers) = parse_hmsg_headers(&header)?;
 
             trace!(
                 subject = %subject,
@@ -456,6 +474,150 @@ impl Connection {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn install_pending_frame(
+        &mut self,
+        sid: u64,
+        length: usize,
+        reply: Option<Subject>,
+        subject: Subject,
+        headers: Option<HeaderMap>,
+        status: Option<StatusCode>,
+        description: Option<String>,
+        payload_len: usize,
+        header_advance: usize,
+    ) -> io::Result<()> {
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(payload_len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "message payload size cannot be allocated",
+            )
+        })?;
+        self.read_buf.advance(header_advance);
+        let take = self.read_buf.len().min(payload_len);
+        if take > 0 {
+            payload.extend_from_slice(&self.read_buf[..take]);
+            self.read_buf.advance(take);
+        }
+        self.pending_frame = Some(PendingFrame {
+            sid,
+            length,
+            reply,
+            subject,
+            headers,
+            status,
+            description,
+            payload,
+            payload_len,
+        });
+        Ok(())
+    }
+
+    fn ensure_read_capacity(&mut self) {
+        let min_spare = self.read_buffer_capacity / 4;
+        let shrink_limit = self.read_buffer_capacity.saturating_mul(2);
+        if self.read_buf.is_empty() {
+            if self.read_buf.try_reclaim(shrink_limit.saturating_add(1))
+                || self.read_buf.capacity() > shrink_limit
+            {
+                self.read_buf = BytesMut::with_capacity(self.read_buffer_capacity);
+            } else if self.read_buf.capacity() < min_spare {
+                self.read_buf.reserve(self.read_buffer_capacity);
+            }
+        } else if self.read_buf.capacity() - self.read_buf.len() < min_spare {
+            let additional = self
+                .read_buffer_capacity
+                .saturating_sub(self.read_buf.len())
+                .max(min_spare);
+            self.read_buf.reserve(additional);
+        }
+    }
+
+    fn poll_pending_frame(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<ServerOp>>> {
+        loop {
+            let remaining = {
+                let pending = self
+                    .pending_frame
+                    .as_ref()
+                    .expect("pending_frame checked by caller");
+                pending.payload_len - pending.payload.len()
+            };
+
+            if remaining > 0 {
+                let pending = self
+                    .pending_frame
+                    .as_mut()
+                    .expect("pending_frame checked by caller");
+                let mut limited = (&mut pending.payload).limit(remaining);
+                let read = self.stream.read_buf(&mut limited);
+                tokio::pin!(read);
+                match read.poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(0)) => {
+                        self.pending_frame = None;
+                        return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.statistics.in_bytes.add(n as u64, Ordering::Relaxed);
+                        continue;
+                    }
+                    Poll::Ready(Err(err)) => {
+                        self.pending_frame = None;
+                        return Poll::Ready(Err(err));
+                    }
+                }
+            }
+
+            if self.read_buf.len() < 2 {
+                self.ensure_read_capacity();
+                let read = self.stream.read_buf(&mut self.read_buf);
+                tokio::pin!(read);
+                match read.poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(0)) => {
+                        self.pending_frame = None;
+                        return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.statistics.in_bytes.add(n as u64, Ordering::Relaxed);
+                        continue;
+                    }
+                    Poll::Ready(Err(err)) => {
+                        self.pending_frame = None;
+                        return Poll::Ready(Err(err));
+                    }
+                }
+            }
+
+            if &self.read_buf[..2] != b"\r\n" {
+                self.pending_frame = None;
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "missing trailing CRLF after message payload",
+                )));
+            }
+            self.read_buf.advance(2);
+
+            let pending = self
+                .pending_frame
+                .take()
+                .expect("pending_frame checked by caller");
+            let op = ServerOp::Message {
+                sid: pending.sid,
+                length: pending.length,
+                reply: pending.reply,
+                subject: pending.subject,
+                headers: pending.headers,
+                payload: Bytes::from(pending.payload),
+                status: pending.status,
+                description: pending.description,
+            };
+            trace!(?op, "read operation completed");
+            return Poll::Ready(Ok(Some(op)));
+        }
+    }
+
     pub(crate) fn read_op(&mut self) -> impl Future<Output = io::Result<Option<ServerOp>>> + '_ {
         future::poll_fn(|cx| self.poll_read_op(cx))
     }
@@ -468,11 +630,20 @@ impl Connection {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<Option<ServerOp>>> {
         loop {
+            if self.pending_frame.is_some() {
+                return self.poll_pending_frame(cx);
+            }
+
             if let Some(op) = self.try_read_op()? {
                 trace!(?op, "read operation completed");
                 return Poll::Ready(Ok(Some(op)));
             }
 
+            if self.pending_frame.is_some() {
+                continue;
+            }
+
+            self.ensure_read_capacity();
             let read_buf = self.stream.read_buf(&mut self.read_buf);
             tokio::pin!(read_buf);
             return match read_buf.poll(cx) {
@@ -654,6 +825,12 @@ impl Connection {
 
             match Pin::new(&mut self.stream).poll_write(cx, buf) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero bytes",
+                    )));
+                }
                 Poll::Ready(Ok(n)) => {
                     self.statistics.out_bytes.add(n as u64, Ordering::Relaxed);
                     self.write_buf_len -= n;
@@ -668,6 +845,12 @@ impl Connection {
                         }
                         None => {
                             self.flattened_writes.advance(n);
+                            if self.flattened_writes.is_empty()
+                                && self.flattened_writes.try_reclaim(SOFT_WRITE_BUF_LIMIT + 1)
+                            {
+                                self.flattened_writes =
+                                    BytesMut::with_capacity(FLATTENED_WRITES_CAPACITY);
+                            }
                         }
                     }
                     continue;
@@ -705,6 +888,12 @@ impl Connection {
 
             match Pin::new(&mut self.stream).poll_write_vectored(cx, &writes[..writes_len]) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero bytes",
+                    )));
+                }
                 Poll::Ready(Ok(mut n)) => {
                     self.statistics.out_bytes.add(n as u64, Ordering::Relaxed);
                     self.write_buf_len -= n;
@@ -721,6 +910,11 @@ impl Connection {
                     }
 
                     self.flattened_writes.advance(n);
+                    if self.flattened_writes.is_empty()
+                        && self.flattened_writes.try_reclaim(SOFT_WRITE_BUF_LIMIT + 1)
+                    {
+                        self.flattened_writes = BytesMut::with_capacity(FLATTENED_WRITES_CAPACITY);
+                    }
                 }
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
             }
@@ -854,11 +1048,10 @@ where
     ) -> Poll<std::io::Result<usize>> {
         let mut this = self.project();
 
-        let data = buf.to_vec();
         match this.inner.poll_ready_unpin(cx) {
             Poll::Ready(Ok(())) => match this
                 .inner
-                .start_send_unpin(tokio_websockets::Message::binary(data))
+                .start_send_unpin(tokio_websockets::Message::binary(buf.to_vec()))
             {
                 Ok(()) => Poll::Ready(Ok(buf.len())),
                 Err(e) => Poll::Ready(Err(std::io::Error::other(e))),
@@ -883,8 +1076,88 @@ where
     }
 }
 
-/// Encodes one publish operation, payload included, exactly as
-/// [`Connection::enqueue_publish`] writes it.
+fn parse_hmsg_headers(
+    header: &Bytes,
+) -> io::Result<(Option<StatusCode>, Option<String>, HeaderMap)> {
+    let mut lines =
+        lines(std::str::from_utf8(header).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "header isn't valid utf-8")
+        })?)
+        .peekable();
+    let version_line = lines.next().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "no header version line found")
+    })?;
+
+    let version_line_suffix = version_line
+        .strip_prefix("NATS/1.0")
+        .map(str::trim)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "header version line does not begin with `NATS/1.0`",
+            )
+        })?;
+
+    let (status, description) = version_line_suffix
+        .split_once(' ')
+        .map(|(status, description)| (status.trim(), description.trim()))
+        .unwrap_or((version_line_suffix, ""));
+    let status = if !status.is_empty() {
+        Some(
+            status
+                .parse::<StatusCode>()
+                .map_err(|_| std::io::Error::other("could not parse status parameter"))?,
+        )
+    } else {
+        None
+    };
+    let description = if !description.is_empty() {
+        Some(description.to_owned())
+    } else {
+        None
+    };
+
+    let mut headers = if lines.peek().is_some_and(|line| !line.is_empty()) {
+        HeaderMap::with_capacity(4)
+    } else {
+        HeaderMap::new()
+    };
+    while let Some(line) = lines.next() {
+        if line.is_empty() {
+            continue;
+        }
+
+        let colon = memchr::memchr(b':', line.as_bytes());
+        let (name, value) = colon
+            .map(|at| (&line[..at], &line[at + 1..]))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "no header version line found")
+            })?;
+
+        let name = HeaderName::shared(header, name)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+
+        // A value on one line shares the header bytes; one split over several lines is joined
+        let value = value.trim_start();
+        if !lines
+            .peek()
+            .is_some_and(|s| s.starts_with(char::is_whitespace))
+        {
+            headers.append(name, HeaderValue::shared(header, value.trim_end()));
+            continue;
+        }
+        let mut value = value.to_owned();
+        while let Some(v) = lines.next_if(|s| s.starts_with(char::is_whitespace)) {
+            value.push_str(v);
+        }
+        value.truncate(value.trim_end().len());
+
+        headers.append(name, value.into_header_value());
+    }
+
+    Ok((status, description, headers))
+}
+
 /// Splits header text into lines as `str::lines` does, finding each `\n` with memchr
 fn lines(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(text).filter(|text| !text.is_empty());
@@ -900,6 +1173,8 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Encodes one publish operation, payload included, exactly as
+/// [`Connection::enqueue_publish`] writes it.
 pub(crate) fn encode_publish(
     buf: &mut BytesMut,
     subject: &Subject,
@@ -1395,6 +1670,256 @@ mod read_op {
         let err = connection.read_op().await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
+
+    #[tokio::test]
+    async fn large_msg_streams_without_growing_read_buf() {
+        let (stream, mut server) = io::duplex(16 * 1024);
+        let stats = Arc::new(Statistics::default());
+        let mut connection = Connection::new(Box::new(stream), 8 * 1024, stats.clone());
+
+        let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let mut wire = format!("MSG BIG.DATA 7 {}\r\n", payload.len()).into_bytes();
+        wire.extend_from_slice(&payload);
+        wire.extend_from_slice(b"\r\nMSG SMALL 7 2\r\nok\r\n");
+        let total_wire = wire.len() as u64;
+        let writer = tokio::spawn(async move {
+            for chunk in wire.chunks(11 * 1024) {
+                server.write_all(chunk).await.unwrap();
+            }
+            server.flush().await.unwrap();
+        });
+
+        let first = connection.read_op().await.unwrap();
+        let Some(ServerOp::Message {
+            sid,
+            subject,
+            payload: got,
+            length,
+            ..
+        }) = first
+        else {
+            panic!("expected large MSG, got {first:?}");
+        };
+        assert_eq!(sid, 7);
+        assert_eq!(subject.as_str(), "BIG.DATA");
+        assert_eq!(got.as_ref(), expected.as_slice());
+        assert_eq!(length, "BIG.DATA".len() + expected.len());
+        assert!(
+            connection.read_buf.capacity() <= 8 * 1024,
+            "read_buf bloated to {}",
+            connection.read_buf.capacity()
+        );
+
+        let second = connection.read_op().await.unwrap();
+        let Some(ServerOp::Message {
+            subject,
+            payload: small,
+            ..
+        }) = second
+        else {
+            panic!("expected pipelined small MSG, got {second:?}");
+        };
+        assert_eq!(subject.as_str(), "SMALL");
+        assert_eq!(small.as_ref(), b"ok");
+        assert_eq!(
+            stats.in_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            total_wire
+        );
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_hmsg_handles_split_headers_and_split_crlf() {
+        let (stream, mut server) = io::duplex(8 * 1024);
+        let mut connection =
+            Connection::new(Box::new(stream), 8 * 1024, Arc::new(Statistics::default()));
+
+        let headers = b"NATS/1.0\r\nX-Kind: blob\r\n\r\n";
+        let payload = vec![0x5Au8; 128 * 1024];
+        let total = headers.len() + payload.len();
+        let expected = payload.clone();
+
+        let writer = tokio::spawn(async move {
+            let line = format!("HMSG EFS.BLOCK 3 INBOX.1 {} {}\r\n", headers.len(), total);
+            server.write_all(line.as_bytes()).await.unwrap();
+            server.write_all(&headers[..10]).await.unwrap();
+            server.flush().await.unwrap();
+            tokio::task::yield_now().await;
+            server.write_all(&headers[10..]).await.unwrap();
+            server.write_all(&payload[..1024]).await.unwrap();
+            server.flush().await.unwrap();
+            tokio::task::yield_now().await;
+            for chunk in payload[1024..].chunks(13 * 1024) {
+                server.write_all(chunk).await.unwrap();
+            }
+            // Split the trailing CRLF across two writes.
+            server.write_all(b"\r").await.unwrap();
+            server.flush().await.unwrap();
+            tokio::task::yield_now().await;
+            server.write_all(b"\n").await.unwrap();
+            server.flush().await.unwrap();
+        });
+
+        let op = connection.read_op().await.unwrap();
+        let Some(ServerOp::Message {
+            sid,
+            subject,
+            reply,
+            headers: got_headers,
+            payload: got_payload,
+            length,
+            ..
+        }) = op
+        else {
+            panic!("expected large HMSG, got {op:?}");
+        };
+        assert_eq!(sid, 3);
+        assert_eq!(subject.as_str(), "EFS.BLOCK");
+        assert_eq!(reply.as_deref(), Some("INBOX.1"));
+        assert_eq!(got_headers.unwrap().get("X-Kind").unwrap().as_str(), "blob");
+        assert_eq!(got_payload.as_ref(), expected.as_slice());
+        assert_eq!(length, "EFS.BLOCK".len() + "INBOX.1".len() + total);
+        assert!(
+            connection.read_buf.capacity() <= 8 * 1024,
+            "read_buf bloated to {}",
+            connection.read_buf.capacity()
+        );
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_msg_eof_and_bad_crlf_return_errors() {
+        let (stream, mut server) = io::duplex(8 * 1024);
+        let mut connection =
+            Connection::new(Box::new(stream), 8 * 1024, Arc::new(Statistics::default()));
+
+        server
+            .write_all(b"MSG TRUNC 1 70000\r\npartial")
+            .await
+            .unwrap();
+        drop(server);
+
+        let err = connection.read_op().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+
+        // EOF during trailing CRLF read after full payload.
+        let (stream, mut server) = io::duplex(128 * 1024);
+        let mut connection =
+            Connection::new(Box::new(stream), 8 * 1024, Arc::new(Statistics::default()));
+        let writer = tokio::spawn(async move {
+            server
+                .write_all(b"MSG TRUNC.CRLF 1 70000\r\n")
+                .await
+                .unwrap();
+            server.write_all(&vec![b'a'; 70000]).await.unwrap();
+            server.write_all(b"\r").await.unwrap();
+        });
+        let err = connection.read_op().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        writer.await.unwrap();
+
+        let (stream, mut server) = io::duplex(128 * 1024);
+        let mut connection =
+            Connection::new(Box::new(stream), 8 * 1024, Arc::new(Statistics::default()));
+        let writer = tokio::spawn(async move {
+            server.write_all(b"MSG BAD 1 70000\r\n").await.unwrap();
+            server.write_all(&vec![b'a'; 70000]).await.unwrap();
+            server.write_all(b"XX").await.unwrap();
+        });
+        let err = connection.read_op().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        writer.await.unwrap();
+
+        // Malformed header on the large HMSG slow path.
+        let (stream, mut server) = io::duplex(8 * 1024);
+        let mut connection =
+            Connection::new(Box::new(stream), 8 * 1024, Arc::new(Statistics::default()));
+        server
+            .write_all(b"HMSG BAD.HDR 1 12 70012\r\nBAD/1.0\r\n\r\n\r\n")
+            .await
+            .unwrap();
+        let err = connection.read_op().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn oversized_isize_lengths_return_invalid_input_without_panicking() {
+        let too_big = (isize::MAX as usize) + 1;
+        for wire in [
+            format!("MSG foo 1 {too_big}\r\n"),
+            format!("HMSG foo 1 {too_big} {too_big}\r\n"),
+            format!("HMSG foo 1 12 {too_big}\r\nNATS/1.0\r\n\r\n"),
+        ] {
+            let (stream, mut server) = io::duplex(128);
+            let mut connection =
+                Connection::new(Box::new(stream), 0, Arc::new(Statistics::default()));
+            server.write_all(wire.as_bytes()).await.unwrap();
+            let err = connection.read_op().await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{wire:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn large_msg_already_holding_full_payload_and_partial_crlf() {
+        // Test both 0 and 1 trailing CRLF bytes already in read_buf when entering pending_frame.
+        for buffered_crlf in [0usize, 1] {
+            let (stream, mut server) = io::duplex(256 * 1024);
+            let mut connection = Connection::new(
+                Box::new(stream),
+                128 * 1024,
+                Arc::new(Statistics::default()),
+            );
+            let payload = vec![b'z'; 70_000];
+            let expected = payload.clone();
+
+            let writer = tokio::spawn(async move {
+                let mut first = format!("MSG EXACT 5 {}\r\n", payload.len()).into_bytes();
+                first.extend_from_slice(&payload);
+                if buffered_crlf == 1 {
+                    first.push(b'\r');
+                }
+                server.write_all(&first).await.unwrap();
+                server.flush().await.unwrap();
+                tokio::task::yield_now().await;
+                if buffered_crlf == 1 {
+                    server.write_all(b"\n").await.unwrap();
+                } else {
+                    server.write_all(b"\r\n").await.unwrap();
+                }
+                server.flush().await.unwrap();
+            });
+
+            let op = connection.read_op().await.unwrap();
+            let Some(ServerOp::Message { payload: got, .. }) = op else {
+                panic!("expected MSG, got {op:?}");
+            };
+            assert_eq!(got.as_ref(), expected.as_slice());
+            writer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn read_buf_reuses_4k_slab_without_thrashing_or_doubling() {
+        let (stream, mut server) = io::duplex(8 * 1024);
+        let mut connection = Connection::new(Box::new(stream), 0, Arc::new(Statistics::default()));
+        let mut retained = Vec::new();
+        for _ in 0..10 {
+            server.write_all(b"MSG A 1 4\r\nping\r\n").await.unwrap();
+            let Some(ServerOp::Message { payload, .. }) = connection.read_op().await.unwrap()
+            else {
+                panic!("expected MSG");
+            };
+            retained.push(payload);
+        }
+        // All 10 messages fit well inside the initial 4 KiB slab without abandoning it.
+        let base_cap = connection.read_buf.capacity();
+        assert!(
+            base_cap >= 3500 && base_cap <= 4096,
+            "unexpected 4k slab capacity after 10 small frames: {base_cap}"
+        );
+        drop(retained);
+    }
 }
 
 #[cfg(test)]
@@ -1645,5 +2170,93 @@ mod write_op {
             buffer,
             "CONNECT {\"verbose\":false,\"pedantic\":false,\"jwt\":null,\"nkey\":null,\"sig\":null,\"name\":null,\"echo\":false,\"lang\":\"Rust\",\"version\":\"1.0.0\",\"protocol\":1,\"tls_required\":false,\"user\":null,\"pass\":null,\"auth_token\":null,\"headers\":false,\"no_responders\":false}\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn write_zero_returns_error_instead_of_spinning() {
+        use std::io::IoSlice;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct ZeroWriter {
+            vectored: bool,
+        }
+        impl AsyncRead for ZeroWriter {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for ZeroWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(0))
+            }
+            fn poll_write_vectored(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _bufs: &[IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(0))
+            }
+            fn is_write_vectored(&self) -> bool {
+                self.vectored
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for vectored in [false, true] {
+            let mut connection = Connection::new(
+                Box::new(ZeroWriter { vectored }),
+                0,
+                Arc::new(Statistics::default()),
+            );
+            let err = connection
+                .easy_write_and_flush([ClientOp::Ping].iter())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        }
+    }
+
+    #[tokio::test]
+    async fn flattened_writes_shrinks_after_large_burst() {
+        let (stream, mut server) = io::duplex(1024 * 1024);
+        let mut connection = Connection::new(Box::new(stream), 0, Arc::new(Statistics::default()));
+        let subject = Subject::from("BURST");
+        let payload = bytes::Bytes::from_static(&[b'x'; 2048]);
+        // Enqueue > SOFT_WRITE_BUF_LIMIT (512 KiB) of small writes into flattened_writes.
+        for _ in 0..300 {
+            connection.enqueue_publish(&subject, payload.clone(), None, None);
+        }
+        assert!(connection.flattened_writes.capacity() > super::SOFT_WRITE_BUF_LIMIT);
+
+        let reader = tokio::spawn(async move {
+            let mut sink = Vec::new();
+            server.read_to_end(&mut sink).await.unwrap();
+            sink.len()
+        });
+        connection
+            .easy_write_and_flush(std::iter::empty())
+            .await
+            .unwrap();
+        assert_eq!(
+            connection.flattened_writes.capacity(),
+            super::FLATTENED_WRITES_CAPACITY
+        );
+        drop(connection);
+        assert!(reader.await.unwrap() > super::SOFT_WRITE_BUF_LIMIT);
     }
 }

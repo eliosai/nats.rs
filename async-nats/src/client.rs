@@ -239,7 +239,6 @@ impl Sink<OutboundMessage> for Client {
 pub struct Batch {
     wire: BytesMut,
     messages: usize,
-    bytes: u64,
 }
 
 impl Batch {
@@ -248,7 +247,6 @@ impl Batch {
         Batch {
             wire: BytesMut::with_capacity(capacity),
             messages: 0,
-            bytes: 0,
         }
     }
 
@@ -927,10 +925,7 @@ impl Client {
             reply.as_ref(),
             headers.as_ref(),
         );
-        let header_len = headers.as_ref().map_or(0, HeaderMap::len);
-        let reply_len = reply.as_ref().map_or(0, |reply| reply.len());
         batch.messages += 1;
-        batch.bytes += (payload.len() + reply_len + subject.len() + header_len) as u64;
         Ok(())
     }
 
@@ -968,9 +963,8 @@ impl Client {
         let command = Command::PublishBatch {
             wire: batch.wire.split().freeze(),
             messages: batch.messages as u64,
-            bytes: batch.bytes,
         };
-        (batch.messages, batch.bytes) = (0, 0);
+        batch.messages = 0;
         self.sender.send(command).await?;
         Ok(())
     }
