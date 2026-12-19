@@ -488,6 +488,105 @@ impl ConnectOptions {
         self.credentials(&cred_file_contents)
     }
 
+    /// Authenticate with a credentials file that is reloaded from disk on every connect and reconnect.
+    ///
+    /// Reads and validates the file eagerly so misconfiguration fails fast at startup. On each
+    /// subsequent connect or reconnect, re-reads the file off the blocking pool and falls back to
+    /// the last valid credentials if a transient read or parse error occurs during rotation.
+    #[cfg(feature = "nkeys")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "nkeys")))]
+    pub async fn credentials_file_reload(mut self, path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let contents = crate::auth_utils::load_creds(&path).await?;
+        let (jwt, key_pair) = crate::auth_utils::parse_jwt_and_key_from_creds(&contents)?;
+        let cached = Arc::new(std::sync::Mutex::new((jwt.to_owned(), Arc::new(key_pair))));
+        self.auth.jwt = None;
+        self.auth.nkey = None;
+        self.auth.signature_callback = None;
+        self.auth_callback = Some(CallbackArg1::<Vec<u8>, Result<Auth, AuthError>>(Arc::new(
+            move |nonce| {
+                let path = path.clone();
+                let cached = Arc::clone(&cached);
+                Box::pin(async move {
+                    let (jwt, key_pair) =
+                        match crate::auth_utils::load_creds(&path).await.and_then(|raw| {
+                            crate::auth_utils::parse_jwt_and_key_from_creds(&raw)
+                                .map(|(jwt, kp)| (jwt.to_owned(), Arc::new(kp)))
+                        }) {
+                            Ok(fresh) => {
+                                *cached.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
+                                fresh
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to reload credentials file; using cached credentials"
+                                );
+                                cached.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                            }
+                        };
+                    let signature = key_pair.sign(&nonce).map_err(AuthError::new)?;
+                    let mut auth = Auth::new();
+                    auth.jwt = Some(jwt);
+                    auth.signature = Some(signature);
+                    Ok(auth)
+                })
+            },
+        )));
+        Ok(self)
+    }
+
+    /// Authenticate with an nkey seed file that is reloaded from disk on every connect and reconnect.
+    ///
+    /// Reads and validates the seed eagerly so misconfiguration fails fast at startup. On each
+    /// subsequent connect or reconnect, re-reads the file off the blocking pool and falls back to
+    /// the last valid key pair if a transient read or parse error occurs during rotation.
+    #[cfg(feature = "nkeys")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "nkeys")))]
+    pub async fn nkey_file_reload(mut self, path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let contents = crate::auth_utils::load_creds(&path).await?;
+        let key_pair = nkeys::KeyPair::from_seed(contents.trim())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let cached = Arc::new(std::sync::Mutex::new(Arc::new(key_pair)));
+        self.auth.jwt = None;
+        self.auth.nkey = None;
+        self.auth.signature_callback = None;
+        self.auth_callback = Some(CallbackArg1::<Vec<u8>, Result<Auth, AuthError>>(Arc::new(
+            move |nonce| {
+                let path = path.clone();
+                let cached = Arc::clone(&cached);
+                Box::pin(async move {
+                    let key_pair =
+                        match crate::auth_utils::load_creds(&path).await.and_then(|raw| {
+                            nkeys::KeyPair::from_seed(raw.trim())
+                                .map(Arc::new)
+                                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+                        }) {
+                            Ok(fresh) => {
+                                *cached.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Arc::clone(&fresh);
+                                fresh
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to reload nkey file; using cached nkey"
+                                );
+                                Arc::clone(&cached.lock().unwrap_or_else(|e| e.into_inner()))
+                            }
+                        };
+                    let signature = key_pair.sign(&nonce).map_err(AuthError::new)?;
+                    let mut auth = Auth::new();
+                    auth.nkey = Some(key_pair.public_key());
+                    auth.signature = Some(signature);
+                    Ok(auth)
+                })
+            },
+        )));
+        Ok(self)
+    }
+
     /// Authenticate with NATS using a credential str, in the creds file format.
     ///
     /// # Example
@@ -1232,3 +1331,122 @@ impl std::fmt::Debug for AuthError {
 }
 
 impl std::error::Error for AuthError {}
+
+#[cfg(all(test, feature = "nkeys"))]
+mod reload_tests {
+    use super::*;
+
+    fn creds_text(jwt: &str, seed: &str) -> String {
+        format!(
+            "-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n\n-----BEGIN USER NKEY SEED-----\n{seed}\n------END USER NKEY SEED------\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn credentials_file_reload_rotates_and_falls_back_on_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "nats-creds-reload-{}-{}",
+            std::process::id(),
+            nuid::next()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user.creds");
+
+        let kp1 = nkeys::KeyPair::new_user();
+        let kp2 = nkeys::KeyPair::new_user();
+        std::fs::write(&path, creds_text("jwt.one.sig", &kp1.seed().unwrap())).unwrap();
+
+        let opts = ConnectOptions::new()
+            .credentials_file_reload(&path)
+            .await
+            .unwrap();
+        let cb = opts.auth_callback.as_ref().unwrap();
+
+        let nonce = b"nonce-1".to_vec();
+        let auth1 = cb.call(nonce.clone()).await.unwrap();
+        assert_eq!(auth1.jwt.as_deref(), Some("jwt.one.sig"));
+        assert!(kp1
+            .verify(&nonce, auth1.signature.as_ref().unwrap())
+            .is_ok());
+
+        // Rotate file to second credential pair.
+        std::fs::write(&path, creds_text("jwt.two.sig", &kp2.seed().unwrap())).unwrap();
+        let auth2 = cb.call(nonce.clone()).await.unwrap();
+        assert_eq!(auth2.jwt.as_deref(), Some("jwt.two.sig"));
+        assert!(kp2
+            .verify(&nonce, auth2.signature.as_ref().unwrap())
+            .is_ok());
+
+        // Truncate/corrupt file; callback must fall back to last valid pair (kp2).
+        std::fs::write(&path, "truncated").unwrap();
+        let auth3 = cb.call(nonce.clone()).await.unwrap();
+        assert_eq!(auth3.jwt.as_deref(), Some("jwt.two.sig"));
+        assert!(kp2
+            .verify(&nonce, auth3.signature.as_ref().unwrap())
+            .is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nkey_file_reload_rotates_and_falls_back_on_missing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "nats-nkey-reload-{}-{}",
+            std::process::id(),
+            nuid::next()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user.nk");
+
+        let kp1 = nkeys::KeyPair::new_user();
+        let kp2 = nkeys::KeyPair::new_user();
+        std::fs::write(&path, format!("{}\n", kp1.seed().unwrap())).unwrap();
+
+        let opts = ConnectOptions::new().nkey_file_reload(&path).await.unwrap();
+        let cb = opts.auth_callback.as_ref().unwrap();
+
+        let nonce = b"nonce-2".to_vec();
+        let auth1 = cb.call(nonce.clone()).await.unwrap();
+        assert_eq!(auth1.nkey.as_deref(), Some(kp1.public_key().as_str()));
+        assert!(kp1
+            .verify(&nonce, auth1.signature.as_ref().unwrap())
+            .is_ok());
+
+        std::fs::write(&path, format!("{}\n", kp2.seed().unwrap())).unwrap();
+        let auth2 = cb.call(nonce.clone()).await.unwrap();
+        assert_eq!(auth2.nkey.as_deref(), Some(kp2.public_key().as_str()));
+        assert!(kp2
+            .verify(&nonce, auth2.signature.as_ref().unwrap())
+            .is_ok());
+
+        // Missing file falls back to cached kp2.
+        std::fs::remove_file(&path).unwrap();
+        let auth3 = cb.call(nonce.clone()).await.unwrap();
+        assert_eq!(auth3.nkey.as_deref(), Some(kp2.public_key().as_str()));
+        assert!(kp2
+            .verify(&nonce, auth3.signature.as_ref().unwrap())
+            .is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reload_helpers_fail_fast_on_invalid_initial_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "nats-invalid-reload-{}-{}",
+            std::process::id(),
+            nuid::next()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.creds");
+        std::fs::write(&path, "not valid").unwrap();
+
+        assert!(ConnectOptions::new()
+            .credentials_file_reload(&path)
+            .await
+            .is_err());
+        assert!(ConnectOptions::new().nkey_file_reload(&path).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
