@@ -264,11 +264,24 @@ impl fmt::Display for Subject {
 
 pub trait ToSubject {
     fn to_subject(&self) -> Subject;
+
+    /// Converts `self` into a [`Subject`], avoiding a copy when `self` already owns its bytes.
+    fn into_subject(self) -> Subject
+    where
+        Self: Sized,
+    {
+        self.to_subject()
+    }
 }
 
 impl ToSubject for Subject {
     fn to_subject(&self) -> Subject {
         self.to_owned()
+    }
+
+    #[inline]
+    fn into_subject(self) -> Subject {
+        self
     }
 }
 
@@ -276,11 +289,21 @@ impl ToSubject for &'static str {
     fn to_subject(&self) -> Subject {
         Subject::from_static(self)
     }
+
+    #[inline]
+    fn into_subject(self) -> Subject {
+        Subject::from_static(self)
+    }
 }
 
 impl ToSubject for String {
     fn to_subject(&self) -> Subject {
         Subject::from(self.as_str())
+    }
+
+    #[inline]
+    fn into_subject(self) -> Subject {
+        Subject::from(self)
     }
 }
 

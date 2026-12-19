@@ -20,7 +20,6 @@ use crate::{error, header, message, Error, HeaderValue};
 use crate::{subject::Subject, HeaderMap};
 use bytes::Bytes;
 use futures_util::future::TryFutureExt;
-use futures_util::StreamExt;
 use std::fmt::Display;
 use std::{mem, time::Duration};
 
@@ -141,7 +140,7 @@ impl PublishMessage {
     /// [crate::jetstream::context::traits::Publisher::publish_message].
     pub fn outbound_message<S: ToSubject>(self, subject: S) -> OutboundMessage {
         OutboundMessage {
-            subject: subject.to_subject(),
+            subject: subject.into_subject(),
             payload: self.payload,
             headers: self.headers,
         }
@@ -286,7 +285,7 @@ impl Message {
     pub async fn ack(&self) -> Result<(), Error> {
         if let Some(ref reply) = self.reply {
             self.context
-                .client
+                .client_ref()
                 .publish(reply.clone(), "".into())
                 .map_err(Error::from)
                 .await
@@ -327,7 +326,7 @@ impl Message {
     pub async fn ack_with(&self, kind: AckKind) -> Result<(), Error> {
         if let Some(ref reply) = self.reply {
             self.context
-                .client
+                .client_ref()
                 .publish(reply.to_owned(), kind.into())
                 .map_err(Error::from)
                 .await
@@ -370,29 +369,7 @@ impl Message {
     /// # }
     /// ```
     pub async fn double_ack_with(&self, ack_kind: AckKind) -> Result<(), Error> {
-        if let Some(ref reply) = self.reply {
-            let inbox = self.context.client.new_inbox();
-            let mut subscription = self.context.client.subscribe(inbox.clone()).await?;
-            self.context
-                .client
-                .publish_with_reply(reply.clone(), inbox, ack_kind.into())
-                .await?;
-            match tokio::time::timeout(self.context.timeout_or_default(), subscription.next())
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "double ack response timed out",
-                    )
-                })? {
-                Some(_) => Ok(()),
-                None => Err(Box::new(std::io::Error::other("subscription dropped"))),
-            }
-        } else {
-            Err(Box::new(std::io::Error::other(
-                "No reply subject, not a JetStream message",
-            )))
-        }
+        double_ack_reply(&self.context, self.reply.as_ref(), ack_kind).await
     }
 
     /// Acknowledges a message delivery by sending `+ACK` to the server
@@ -607,7 +584,7 @@ impl Acker {
     pub async fn ack(&self) -> Result<(), Error> {
         if let Some(ref reply) = self.reply {
             self.context
-                .client
+                .client_ref()
                 .publish(reply.to_owned(), "".into())
                 .map_err(Error::from)
                 .await
@@ -652,7 +629,7 @@ impl Acker {
     pub async fn ack_with(&self, kind: AckKind) -> Result<(), Error> {
         if let Some(ref reply) = self.reply {
             self.context
-                .client
+                .client_ref()
                 .publish(reply.to_owned(), kind.into())
                 .map_err(Error::from)
                 .await
@@ -700,29 +677,7 @@ impl Acker {
     /// # }
     /// ```
     pub async fn double_ack_with(&self, ack_kind: AckKind) -> Result<(), Error> {
-        if let Some(ref reply) = self.reply {
-            let inbox = self.context.client.new_inbox();
-            let mut subscription = self.context.client.subscribe(inbox.to_owned()).await?;
-            self.context
-                .client
-                .publish_with_reply(reply.to_owned(), inbox, ack_kind.into())
-                .await?;
-            match tokio::time::timeout(self.context.timeout_or_default(), subscription.next())
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "double ack response timed out",
-                    )
-                })? {
-                Some(_) => Ok(()),
-                None => Err(Box::new(std::io::Error::other("subscription dropped"))),
-            }
-        } else {
-            Err(Box::new(std::io::Error::other(
-                "No reply subject, not a JetStream message",
-            )))
-        }
+        double_ack_reply(&self.context, self.reply.as_ref(), ack_kind).await
     }
 
     /// Acknowledges a message delivery by sending `+ACK` to the server
@@ -764,6 +719,36 @@ impl Acker {
     pub async fn double_ack(&self) -> Result<(), Error> {
         self.double_ack_with(AckKind::Ack).await
     }
+}
+
+async fn double_ack_reply(
+    context: &Context,
+    reply: Option<&Subject>,
+    ack_kind: AckKind,
+) -> Result<(), Error> {
+    let Some(reply) = reply else {
+        return Err(Box::new(std::io::Error::other(
+            "No reply subject, not a JetStream message",
+        )));
+    };
+    let request = crate::Request::new()
+        .payload(ack_kind.into())
+        .timeout(Some(context.timeout_or_default()));
+    context
+        .client_ref()
+        .send_request(reply.clone(), request)
+        .await
+        .map(|_| ())
+        .map_err(|err| {
+            if err.kind() == crate::RequestErrorKind::TimedOut {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "double ack response timed out",
+                )) as Error
+            } else {
+                Box::new(err) as Error
+            }
+        })
 }
 /// The kinds of response used for acknowledging a processed message.
 #[derive(Debug, Clone, Copy)]

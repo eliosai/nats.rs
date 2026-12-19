@@ -13,6 +13,7 @@
 
 //! A low level `JetStream` responses.
 
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 /// A response returned from a request to jetstream.
@@ -21,4 +22,42 @@ use serde::Deserialize;
 pub enum Response<T> {
     Err { error: super::errors::Error },
     Ok(T),
+}
+
+impl<T: DeserializeOwned> Response<T> {
+    /// Deserializes a JetStream response in a single streaming pass when no `"error"` key
+    /// appears in the payload, avoiding serde's untagged `Content` DOM buffering on happy paths.
+    pub(crate) fn from_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        if memchr::memmem::find(bytes, b"\"error\"").is_none() {
+            serde_json::from_slice::<T>(bytes).map(Response::Ok)
+        } else {
+            serde_json::from_slice(bytes)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Response;
+    use serde::Deserialize;
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    struct Sample {
+        note: String,
+    }
+
+    #[test]
+    fn from_slice_handles_fast_path_errors_and_embedded_error_text() {
+        let ok = Response::<Sample>::from_slice(br#"{"note":"clean"}"#).unwrap();
+        assert!(matches!(ok, Response::Ok(Sample { note }) if note == "clean"));
+
+        let embedded = Response::<Sample>::from_slice(br#"{"note":"error"}"#).unwrap();
+        assert!(matches!(embedded, Response::Ok(Sample { note }) if note == "error"));
+
+        let err = Response::<Sample>::from_slice(
+            br#"{"error":{"code":404,"err_code":10037,"description":"no message found"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(err, Response::Err { error } if error.code() == 404));
+    }
 }

@@ -2731,10 +2731,12 @@ impl<T> DirectGetBuilder<T> {
         let request_subject = if let Some(ref subject) = self.request.last_by_subject {
             format!(
                 "{}.DIRECT.GET.{}.{}",
-                self.context.prefix, self.stream_name, subject
+                self.context.prefix(),
+                self.stream_name,
+                subject
             )
         } else {
-            format!("{}.DIRECT.GET.{}", self.context.prefix, self.stream_name)
+            format!("{}.DIRECT.GET.{}", self.context.prefix(), self.stream_name)
         };
 
         let api_request = self
@@ -2742,7 +2744,7 @@ impl<T> DirectGetBuilder<T> {
             .apply_timeout(crate::client::Request::new().payload(payload));
         let response = self
             .context
-            .client
+            .client_ref()
             .send_request(request_subject, api_request)
             .await?;
 
@@ -2790,6 +2792,16 @@ impl<T> DirectGetBuilder<T> {
 }
 
 impl DirectGetBuilder<WithHeaders> {
+    /// Returns a builder that yields only the raw payload bytes without parsing headers.
+    pub fn without_headers(self) -> DirectGetBuilder<WithoutHeaders> {
+        DirectGetBuilder {
+            context: self.context,
+            stream_name: self.stream_name,
+            request: self.request,
+            _phantom: std::marker::PhantomData,
+        }
+    }
+
     /// Sends the get request and returns a StreamMessage with headers.
     pub async fn send(self) -> Result<StreamMessage, DirectGetError> {
         self.send_internal::<StreamMessage>().await
@@ -2882,7 +2894,7 @@ impl<T> RawMessageBuilder<T> {
 
         let response: Response<GetRawMessage> = self
             .context
-            .request(subject, &self.request)
+            .request_response(subject, &self.request)
             .map_err(|err| RawMessageError::with_source(RawMessageErrorKind::Other, err))
             .await?;
 

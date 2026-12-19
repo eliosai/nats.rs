@@ -230,9 +230,11 @@ impl HeaderMap {
     /// let values = headers.get("Key").unwrap();
     /// ```
     pub fn get<K: IntoHeaderName>(&self, key: K) -> Option<&HeaderValue> {
-        self.inner
-            .get(&key.into_header_name())
-            .and_then(|x| x.first())
+        let values = match key.as_header_name_str() {
+            Some(key) => self.inner.get(key),
+            None => self.inner.get(&key.into_header_name()),
+        };
+        values.and_then(|x| x.first())
     }
 
     /// Gets a last value for a given key. If key is not found, [Option::None] is returned.
@@ -247,9 +249,11 @@ impl HeaderMap {
     /// let values = headers.get_last("Key").unwrap();
     /// ```
     pub fn get_last<K: IntoHeaderName>(&self, key: K) -> Option<&HeaderValue> {
-        self.inner
-            .get(&key.into_header_name())
-            .and_then(|x| x.last())
+        let values = match key.as_header_name_str() {
+            Some(key) => self.inner.get(key),
+            None => self.inner.get(&key.into_header_name()),
+        };
+        values.and_then(|x| x.last())
     }
 
     /// Gets an iterator to the values for a given key.
@@ -267,13 +271,21 @@ impl HeaderMap {
     /// let value2 = values.next();
     /// ```
     pub fn get_all<K: IntoHeaderName>(&self, key: K) -> GetAll<'_, HeaderValue> {
-        let inner = self
-            .inner
-            .get(&key.into_header_name())
-            .map(|x| x.iter())
-            .unwrap_or([].iter());
+        let values = match key.as_header_name_str() {
+            Some(key) => self.inner.get(key),
+            None => self.inner.get(&key.into_header_name()),
+        };
+        let inner = values.map(|x| x.iter()).unwrap_or([].iter());
 
         GetAll { inner }
+    }
+
+    /// Removes all values for a given key in place, returning them if present.
+    pub fn remove<K: IntoHeaderName>(&mut self, key: K) -> Option<Vec<HeaderValue>> {
+        match key.as_header_name_str() {
+            Some(key) => self.inner.remove(key),
+            None => self.inner.remove(&key.into_header_name()),
+        }
     }
 
     #[cfg(test)]
@@ -541,6 +553,11 @@ fn validate_header_value(s: &str) -> Result<(), ParseHeaderValueError> {
 
 pub trait IntoHeaderName {
     fn into_header_name(self) -> HeaderName;
+
+    /// Borrows the header name as a `&str` for zero-allocation map lookups.
+    fn as_header_name_str(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl IntoHeaderName for &str {
@@ -557,6 +574,11 @@ impl IntoHeaderName for &str {
                 inner: HeaderRepr::Custom(self.into()),
             },
         }
+    }
+
+    #[inline]
+    fn as_header_name_str(&self) -> Option<&str> {
+        Some(self)
     }
 }
 
@@ -575,11 +597,21 @@ impl IntoHeaderName for String {
             },
         }
     }
+
+    #[inline]
+    fn as_header_name_str(&self) -> Option<&str> {
+        Some(self.as_str())
+    }
 }
 
 impl IntoHeaderName for HeaderName {
     fn into_header_name(self) -> HeaderName {
         self
+    }
+
+    #[inline]
+    fn as_header_name_str(&self) -> Option<&str> {
+        Some(self.as_str())
     }
 }
 
@@ -738,6 +770,16 @@ standard_headers! {
     (NatsRequiredApiLevel, NATS_REQUIRED_API_LEVEL, b"Nats-Required-Api-Level");
     /// Id of the pull client a pinned client priority consumer delivers to.
     (NatsPinId, NATS_PIN_ID, b"Nats-Pin-Id");
+    /// Key-Value bucket operation (`PUT`, `DEL`, or `PURGE`).
+    (KvOperation, KV_OPERATION, b"KV-Operation");
+    /// Number of pending messages reported on a terminated or expired pull request.
+    (NatsPendingMessages, NATS_PENDING_MESSAGES, b"Nats-Pending-Messages");
+    /// Number of pending bytes reported on a terminated or expired pull request.
+    (NatsPendingBytes, NATS_PENDING_BYTES, b"Nats-Pending-Bytes");
+    /// Error message returned by a NATS Service endpoint.
+    (NatsServiceError, NATS_SERVICE_ERROR, b"Nats-Service-Error");
+    /// Error status code returned by a NATS Service endpoint.
+    (NatsServiceErrorCode, NATS_SERVICE_ERROR_CODE, b"Nats-Service-Error-Code");
 }
 
 /// Value constant for [`NATS_BATCH_COMMIT`]: commit and store the final message.
@@ -812,9 +854,32 @@ enum HeaderRepr {
 ///
 /// `HeaderName` represents standard header names using an `enum`, as such they
 /// will not require an allocation for storage.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Debug)]
 pub struct HeaderName {
     inner: HeaderRepr,
+}
+
+impl PartialEq for HeaderName {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for HeaderName {}
+
+impl std::hash::Hash for HeaderName {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl std::borrow::Borrow<str> for HeaderName {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
 }
 
 impl HeaderName {
@@ -1423,5 +1488,33 @@ mod tests {
                 format!("Value-{}", i)
             );
         }
+    }
+
+    #[test]
+    fn header_map_borrow_str_lookup_and_remove() {
+        let mut headers = HeaderMap::with_capacity(4);
+        headers.append(super::KV_OPERATION, "PUT");
+        headers.append("X-Custom", "first");
+        headers.append("X-Custom", "second");
+
+        assert_eq!(headers.get("KV-Operation").unwrap().as_str(), "PUT");
+        assert_eq!(headers.get(super::KV_OPERATION).unwrap().as_str(), "PUT");
+        assert_eq!(headers.get("X-Custom").unwrap().as_str(), "first");
+        assert_eq!(headers.get_last("X-Custom").unwrap().as_str(), "second");
+        assert_eq!(
+            headers
+                .get_all("X-Custom")
+                .map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
+        // Invalid header name returns None without panicking on lookup/remove.
+        assert!(headers.get("bad:name").is_none());
+        assert!(headers.remove("bad:name").is_none());
+
+        let removed = headers.remove("X-Custom").unwrap();
+        assert_eq!(removed.len(), 2);
+        assert!(headers.get("X-Custom").is_none());
+        assert_eq!(headers.len(), 1);
     }
 }

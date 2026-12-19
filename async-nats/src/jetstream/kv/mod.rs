@@ -26,8 +26,6 @@ use crate::datetime::DateTime;
 use crate::HeaderValue;
 use bytes::Bytes;
 use futures_util::{future::BoxFuture, FutureExt, StreamExt};
-use regex::Regex;
-use std::sync::LazyLock;
 use tracing::debug;
 
 use crate::error::Error;
@@ -87,24 +85,20 @@ fn kv_operation_from_message(message: &crate::message::Message) -> Result<Operat
     }
 }
 
-static VALID_BUCKET_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\A[a-zA-Z0-9_-]+\z").unwrap());
-static VALID_KEY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\A[-/_=\.a-zA-Z0-9]+\z").unwrap());
-
 pub(crate) const MAX_HISTORY: i64 = 64;
 const ALL_KEYS: &str = ">";
 
-const KV_OPERATION: &str = "KV-Operation";
+use crate::header::{KV_OPERATION, NATS_ROLLUP};
 const KV_OPERATION_DELETE: &str = "DEL";
 const KV_OPERATION_PURGE: &str = "PURGE";
 const KV_OPERATION_PUT: &str = "PUT";
-
-use crate::header::NATS_ROLLUP;
 const ROLLUP_SUBJECT: &str = "sub";
 
 pub(crate) fn is_valid_bucket_name(bucket_name: &str) -> bool {
-    VALID_BUCKET_RE.is_match(bucket_name)
+    !bucket_name.is_empty()
+        && bucket_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 pub(crate) fn is_valid_key(key: &str) -> bool {
@@ -112,7 +106,8 @@ pub(crate) fn is_valid_key(key: &str) -> bool {
         return false;
     }
 
-    VALID_KEY_RE.is_match(key)
+    key.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'/' | b'_' | b'=' | b'.'))
 }
 
 /// Configuration values for key value stores.
@@ -367,7 +362,7 @@ impl Store {
         }
         let mut subject = String::new();
         if self.use_jetstream_prefix {
-            subject.push_str(&self.stream.context.prefix);
+            subject.push_str(self.stream.context.prefix());
             subject.push('.');
         }
         subject.push_str(self.put_prefix.as_ref().unwrap_or(&self.prefix));
@@ -405,7 +400,7 @@ impl Store {
                         let message = self.stream.direct_get(revision).await;
                         if let Ok(message) = message.as_ref() {
                             if message.subject.as_str() != subject {
-                                println!("subject mismatch {}", message.subject);
+                                debug!("subject mismatch {}", message.subject);
                                 return Ok(None);
                             }
                         }
@@ -737,7 +732,7 @@ impl Store {
         let consumer = self
             .stream
             .create_consumer(super::consumer::push::OrderedConfig {
-                deliver_subject: self.stream.context.client.new_inbox(),
+                deliver_subject: self.stream.context.client_ref().new_inbox(),
                 description: Some("kv watch consumer".to_string()),
                 filter_subjects: subjects,
                 replay_policy: super::consumer::ReplayPolicy::Instant,
@@ -780,7 +775,7 @@ impl Store {
         let consumer = self
             .stream
             .create_consumer(super::consumer::push::OrderedConfig {
-                deliver_subject: self.stream.context.client.new_inbox(),
+                deliver_subject: self.stream.context.client_ref().new_inbox(),
                 description: Some("kv watch consumer".to_string()),
                 filter_subject: subject,
                 replay_policy: super::consumer::ReplayPolicy::Instant,
@@ -955,7 +950,7 @@ impl Store {
         }
         let mut subject = String::new();
         if self.use_jetstream_prefix {
-            subject.push_str(&self.stream.context.prefix);
+            subject.push_str(self.stream.context.prefix());
             subject.push('.');
         }
         subject.push_str(self.put_prefix.as_ref().unwrap_or(&self.prefix));
@@ -1039,7 +1034,7 @@ impl Store {
         }
         let mut subject = String::new();
         if self.use_jetstream_prefix {
-            subject.push_str(&self.stream.context.prefix);
+            subject.push_str(self.stream.context.prefix());
             subject.push('.');
         }
         subject.push_str(self.put_prefix.as_ref().unwrap_or(&self.prefix));
@@ -1211,7 +1206,7 @@ impl Store {
 
         let mut subject = String::new();
         if self.use_jetstream_prefix {
-            subject.push_str(&self.stream.context.prefix);
+            subject.push_str(self.stream.context.prefix());
             subject.push('.');
         }
         subject.push_str(self.put_prefix.as_ref().unwrap_or(&self.prefix));
@@ -1273,7 +1268,7 @@ impl Store {
         let consumer = self
             .stream
             .create_consumer(super::consumer::push::OrderedConfig {
-                deliver_subject: self.stream.context.client.new_inbox(),
+                deliver_subject: self.stream.context.client_ref().new_inbox(),
                 description: Some("kv history consumer".to_string()),
                 filter_subject: subject,
                 replay_policy: super::consumer::ReplayPolicy::Instant,
@@ -1344,7 +1339,7 @@ impl Store {
         let consumer = self
             .stream
             .create_consumer(super::consumer::push::OrderedConfig {
-                deliver_subject: self.stream.context.client.new_inbox(),
+                deliver_subject: self.stream.context.client_ref().new_inbox(),
                 description: Some("kv history consumer".to_string()),
                 filter_subject: subject,
                 headers_only: true,
@@ -1404,17 +1399,20 @@ impl futures_util::Stream for Watch {
                         .map(|s| s.to_string())
                         .unwrap();
 
-                    if !self.seen_current && info.pending == 0 {
+                    let revision = info.stream_sequence;
+                    let created = info.published;
+                    let delta = info.pending;
+                    if !self.seen_current && delta == 0 {
                         self.seen_current = true;
                     }
 
                     Poll::Ready(Some(Ok(Entry {
                         bucket: self.bucket.clone(),
                         key,
-                        value: message.payload.clone(),
-                        revision: info.stream_sequence,
-                        created: info.published,
-                        delta: info.pending,
+                        value: message.message.payload,
+                        revision,
+                        created,
+                        delta,
                         operation,
                         seen_current: self.seen_current,
                     })))
@@ -1505,7 +1503,10 @@ impl History {
                 format!("failed to parse message metadata: {err}"),
             )
         })?;
-        if info.pending == 0 {
+        let revision = info.stream_sequence;
+        let created = info.published;
+        let delta = info.pending;
+        if delta == 0 {
             self.done = true;
         }
 
@@ -1520,10 +1521,10 @@ impl History {
         Ok(Entry {
             bucket: self.bucket.clone(),
             key,
-            value: message.payload.clone(),
-            revision: info.stream_sequence,
-            created: info.published,
-            delta: info.pending,
+            value: message.message.payload,
+            revision,
+            created,
+            delta,
             operation,
             seen_current: self.done,
         })
@@ -1796,3 +1797,23 @@ pub type PurgeErrorKind = UpdateErrorKind;
 
 pub type HistoryError = WatchError;
 pub type HistoryErrorKind = WatchErrorKind;
+
+#[cfg(test)]
+mod validator_tests {
+    use super::{is_valid_bucket_name, is_valid_key};
+
+    #[test]
+    fn bucket_and_key_ascii_validators_match_rules() {
+        assert!(is_valid_bucket_name("my_Bucket-09"));
+        assert!(!is_valid_bucket_name(""));
+        assert!(!is_valid_bucket_name("bad.dot"));
+        assert!(!is_valid_bucket_name("bad space"));
+
+        assert!(is_valid_key("a/b.c_d-e=1"));
+        assert!(!is_valid_key(""));
+        assert!(!is_valid_key(".leading"));
+        assert!(!is_valid_key("trailing."));
+        assert!(!is_valid_key("bad*wild"));
+        assert!(!is_valid_key("bad key"));
+    }
+}
