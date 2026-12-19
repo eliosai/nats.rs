@@ -50,7 +50,7 @@ const WRITE_FLATTEN_THRESHOLD: usize = 4096;
 const WRITE_VECTORED_CHUNKS: usize = 64;
 /// Minimum read buffer target so callers passing `0` never collapse to 64-byte reads.
 const MIN_READ_BUF_CAPACITY: usize = 4096;
-/// Payloads at or above this size stream into a dedicated exact-sized `BytesMut`
+/// Payloads at or above this size stream into a dedicated exact-sized `Vec<u8>`
 /// outside `read_buf` so multi-MiB frames never trigger doubling reallocs or slab pinning.
 const LARGE_PAYLOAD_THRESHOLD: usize = 64 * 1024;
 /// Initial capacity of `flattened_writes` so `split().freeze()` never snaps back to 64 B.
@@ -107,6 +107,7 @@ pub(crate) struct Connection {
     pub(crate) stream: Box<dyn AsyncReadWrite>,
     read_buf: BytesMut,
     read_buffer_capacity: usize,
+    read_buf_slab_capacity: usize,
     pending_frame: Option<PendingFrame>,
     write_buf: VecDeque<Bytes>,
     write_buf_len: usize,
@@ -124,10 +125,13 @@ impl Connection {
         statistics: Arc<Statistics>,
     ) -> Self {
         let read_buffer_capacity = read_buffer_capacity.max(MIN_READ_BUF_CAPACITY);
+        let read_buf = BytesMut::with_capacity(read_buffer_capacity);
+        let read_buf_slab_capacity = read_buf.capacity();
         Self {
             stream,
-            read_buf: BytesMut::with_capacity(read_buffer_capacity),
+            read_buf,
             read_buffer_capacity,
+            read_buf_slab_capacity,
             pending_frame: None,
             write_buf: VecDeque::new(),
             write_buf_len: 0,
@@ -269,10 +273,8 @@ impl Connection {
                         len + 2,
                     )?;
                 } else {
-                    let need = message_len
-                        .saturating_sub(self.read_buf.len())
-                        .min(LARGE_PAYLOAD_THRESHOLD);
-                    self.read_buf.reserve(need);
+                    let need = message_len.saturating_sub(self.read_buf.len());
+                    self.reserve_read_buf(need);
                 }
                 return Ok(None);
             }
@@ -285,7 +287,7 @@ impl Connection {
             let reply = reply_to.map(Subject::from);
 
             self.read_buf.advance(len + 2);
-            let payload = self.read_buf.split_to(payload_len).freeze();
+            let payload = self.take_read_bytes(payload_len);
             self.read_buf.advance(2);
 
             trace!(
@@ -392,7 +394,7 @@ impl Connection {
                         let need = header_end
                             .saturating_sub(self.read_buf.len())
                             .min(LARGE_PAYLOAD_THRESHOLD);
-                        self.read_buf.reserve(need);
+                        self.reserve_read_buf(need);
                         return Ok(None);
                     }
                     let subject = Subject::from(subject);
@@ -417,8 +419,8 @@ impl Connection {
                 } else {
                     let need = message_len
                         .saturating_sub(self.read_buf.len())
-                        .min(LARGE_PAYLOAD_THRESHOLD);
-                    self.read_buf.reserve(need);
+                        .min(LARGE_PAYLOAD_THRESHOLD.saturating_mul(2));
+                    self.reserve_read_buf(need);
                 }
                 return Ok(None);
             }
@@ -427,14 +429,8 @@ impl Connection {
             let reply = reply_to.map(Subject::from);
 
             self.read_buf.advance(len + 2);
-            let header = if payload_len >= LARGE_PAYLOAD_THRESHOLD {
-                let copy = Bytes::copy_from_slice(&self.read_buf[..header_len]);
-                self.read_buf.advance(header_len);
-                copy
-            } else {
-                self.read_buf.split_to(header_len).freeze()
-            };
-            let payload = self.read_buf.split_to(payload_len).freeze();
+            let header = self.take_read_bytes(header_len);
+            let payload = self.take_read_bytes(payload_len);
             self.read_buf.advance(2);
 
             let (status, description, headers) = parse_hmsg_headers(&header)?;
@@ -514,23 +510,59 @@ impl Connection {
         Ok(())
     }
 
+    fn reset_read_buf(&mut self) {
+        self.read_buf = BytesMut::with_capacity(self.read_buffer_capacity);
+        self.read_buf_slab_capacity = self.read_buf.capacity();
+    }
+
+    fn reserve_read_buf(&mut self, additional: usize) {
+        let old_cap = self.read_buf.capacity();
+        self.read_buf.reserve(additional);
+        let new_cap = self.read_buf.capacity();
+        if new_cap != old_cap {
+            self.read_buf_slab_capacity = self.read_buf_slab_capacity.max(new_cap);
+        }
+    }
+
+    fn take_read_bytes(&mut self, len: usize) -> Bytes {
+        if len == 0 {
+            return Bytes::new();
+        }
+        // Detach small or disproportionate slices so callers retaining decoded Bytes
+        // or HeaderMap values never pin the entire read_buf slab, while keeping
+        // read_buf uniquely owned for O(1) in-place reclamation.
+        let slab = self.read_buf_slab_capacity.max(self.read_buf.capacity());
+        if len <= WRITE_FLATTEN_THRESHOLD || len.saturating_mul(2) < slab {
+            let detached = Bytes::copy_from_slice(&self.read_buf[..len]);
+            self.read_buf.advance(len);
+            detached
+        } else {
+            self.read_buf.split_to(len).freeze()
+        }
+    }
+
     fn ensure_read_capacity(&mut self) {
-        let min_spare = self.read_buffer_capacity / 4;
-        let shrink_limit = self.read_buffer_capacity.saturating_mul(2);
+        let target = self.read_buffer_capacity;
+        let min_spare = target / 4;
         if self.read_buf.is_empty() {
-            if self.read_buf.try_reclaim(shrink_limit.saturating_add(1))
-                || self.read_buf.capacity() > shrink_limit
-            {
-                self.read_buf = BytesMut::with_capacity(self.read_buffer_capacity);
-            } else if self.read_buf.capacity() < min_spare {
-                self.read_buf.reserve(self.read_buffer_capacity);
+            let reset = self.read_buf.capacity() > target
+                || self.read_buf.try_reclaim(target.saturating_add(1))
+                || (self.read_buf.capacity() < target
+                    && !self.read_buf.try_reclaim(target)
+                    && self.read_buf.capacity() < min_spare);
+            if reset {
+                self.reset_read_buf();
             }
-        } else if self.read_buf.capacity() - self.read_buf.len() < min_spare {
-            let additional = self
-                .read_buffer_capacity
-                .saturating_sub(self.read_buf.len())
-                .max(min_spare);
-            self.read_buf.reserve(additional);
+            return;
+        }
+        let spare = self.read_buf.capacity() - self.read_buf.len();
+        if spare == 0 {
+            self.reserve_read_buf(min_spare);
+        } else if spare < min_spare && self.read_buf.capacity() < target {
+            let needed = target.saturating_sub(self.read_buf.len());
+            if !self.read_buf.try_reclaim(needed) && self.read_buf.capacity() < min_spare {
+                self.reserve_read_buf(needed);
+            }
         }
     }
 
@@ -2389,5 +2421,173 @@ mod write_op {
             Some(&headers),
         );
         assert_eq!(single, sliced);
+    }
+
+    #[test]
+    fn small_msg_and_hmsg_do_not_pin_read_buf_slab() {
+        use bytes::Buf;
+        let (stream, _server) = io::duplex(1024);
+        let cap = 256 * 1024;
+        let mut connection =
+            Connection::new(Box::new(stream), cap, Arc::new(Statistics::default()));
+        // Advance close to the end of the slab so remaining capacity is small,
+        // verifying take_read_bytes compares against the full slab rather than tail space.
+        connection
+            .read_buf
+            .extend_from_slice(&vec![b'a'; cap - 32 * 1024]);
+        connection.read_buf.advance(cap - 32 * 1024);
+
+        let body = vec![b'x'; 20 * 1024];
+        connection
+            .read_buf
+            .extend_from_slice(format!("MSG foo 1 {}\r\n", body.len()).as_bytes());
+        connection.read_buf.extend_from_slice(&body);
+        connection.read_buf.extend_from_slice(b"\r\n");
+        let msg = connection.try_read_op().unwrap().unwrap();
+
+        let raw_hdr = b"NATS/1.0\r\nX-Key: val\r\n\r\n";
+        let small = b"hi";
+        connection.read_buf.extend_from_slice(
+            format!(
+                "HMSG bar 2 {} {}\r\n",
+                raw_hdr.len(),
+                raw_hdr.len() + small.len()
+            )
+            .as_bytes(),
+        );
+        connection.read_buf.extend_from_slice(raw_hdr);
+        connection.read_buf.extend_from_slice(small);
+        connection.read_buf.extend_from_slice(b"\r\n");
+        let hmsg = connection.try_read_op().unwrap().unwrap();
+
+        assert!(connection.read_buf.is_empty());
+        // Holding both decoded ops must not prevent read_buf from reclaiming its full slab in place.
+        assert!(connection.read_buf.try_reclaim(cap));
+        assert_eq!(connection.read_buf.capacity(), cap);
+        drop((msg, hmsg));
+    }
+
+    #[test]
+    fn read_buf_shrinks_back_to_target_after_growth() {
+        use bytes::Buf;
+        let (stream, _server) = io::duplex(1024);
+        let cap = 256 * 1024;
+        let mut connection =
+            Connection::new(Box::new(stream), cap, Arc::new(Statistics::default()));
+        connection.read_buf.reserve(cap * 2);
+        assert!(connection.read_buf.capacity() >= cap * 2);
+        connection.read_buf.extend_from_slice(&vec![0u8; cap]);
+        connection.read_buf.advance(cap);
+        assert!(connection.read_buf.is_empty());
+
+        connection.ensure_read_capacity();
+        assert_eq!(connection.read_buf.capacity(), cap);
+    }
+
+    #[test]
+    fn empty_unique_read_buf_rewinds_before_next_large_frame() {
+        let (stream, _server) = io::duplex(1024);
+        let cap = 64 * 1024;
+        let mut connection =
+            Connection::new(Box::new(stream), cap, Arc::new(Statistics::default()));
+        let first = vec![b'a'; 20 * 1024];
+        connection
+            .read_buf
+            .extend_from_slice(format!("MSG a 1 {}\r\n", first.len()).as_bytes());
+        connection.read_buf.extend_from_slice(&first);
+        connection.read_buf.extend_from_slice(b"\r\n");
+        let _ = connection.try_read_op().unwrap().unwrap();
+        assert!(connection.read_buf.is_empty());
+
+        connection.ensure_read_capacity();
+        assert_eq!(connection.read_buf.capacity(), cap);
+
+        let second = vec![b'b'; 50 * 1024];
+        connection
+            .read_buf
+            .extend_from_slice(format!("MSG b 1 {}\r\n", second.len()).as_bytes());
+        connection.read_buf.extend_from_slice(&second);
+        connection.read_buf.extend_from_slice(b"\r\n");
+        let _ = connection.try_read_op().unwrap().unwrap();
+        assert_eq!(connection.read_buf_slab_capacity, cap);
+    }
+
+    #[test]
+    fn partial_55k_frame_on_64k_read_buf_does_not_double() {
+        let (stream, _server) = io::duplex(1024);
+        let cap = 64 * 1024;
+        let mut connection =
+            Connection::new(Box::new(stream), cap, Arc::new(Statistics::default()));
+        let payload_len = 55 * 1024;
+        let header = format!("MSG a 1 {payload_len}\r\n");
+        connection.read_buf.extend_from_slice(header.as_bytes());
+        connection
+            .read_buf
+            .extend_from_slice(&vec![b'x'; 50 * 1024 - header.len()]);
+        assert!(connection.try_read_op().unwrap().is_none());
+
+        connection.ensure_read_capacity();
+        assert_eq!(connection.read_buf.capacity(), cap);
+        assert_eq!(connection.read_buf_slab_capacity, cap);
+
+        let rest = payload_len - (50 * 1024 - header.len());
+        connection.read_buf.extend_from_slice(&vec![b'x'; rest]);
+        connection.read_buf.extend_from_slice(b"\r\n");
+        let op = connection.try_read_op().unwrap().unwrap();
+        assert!(
+            matches!(op, crate::ServerOp::Message { payload, .. } if payload.len() == payload_len)
+        );
+        assert_eq!(connection.read_buf_slab_capacity, cap);
+    }
+
+    #[test]
+    fn pipelined_tail_frame_in_oversized_slab_detaches_without_pinning() {
+        use bytes::Buf;
+        let (stream, _server) = io::duplex(1024);
+        let cap = 64 * 1024;
+        let mut connection =
+            Connection::new(Box::new(stream), cap, Arc::new(Statistics::default()));
+        connection.reserve_read_buf(512 * 1024);
+        let oversized = connection.read_buf.capacity();
+        assert!(oversized >= 512 * 1024);
+
+        let body = vec![b'y'; 33 * 1024];
+        let hdr = format!("MSG tail 1 {}\r\n", body.len());
+        let pad = oversized - (hdr.len() + body.len() + 2);
+        connection.read_buf.extend_from_slice(&vec![b'p'; pad]);
+        connection.read_buf.advance(pad);
+        connection.read_buf.extend_from_slice(hdr.as_bytes());
+        connection.read_buf.extend_from_slice(&body);
+        connection.read_buf.extend_from_slice(b"\r\n");
+
+        let op = connection.try_read_op().unwrap().unwrap();
+        assert!(connection.read_buf.is_empty());
+        assert!(connection.read_buf.try_reclaim(oversized));
+        connection.ensure_read_capacity();
+        assert_eq!(connection.read_buf.capacity(), cap);
+        drop(op);
+    }
+
+    #[test]
+    fn msg_of_65535_bytes_reserves_trailing_crlf_without_doubling() {
+        let (stream, _server) = io::duplex(1024);
+        let mut connection =
+            Connection::new(Box::new(stream), 4096, Arc::new(Statistics::default()));
+        let payload_len = super::LARGE_PAYLOAD_THRESHOLD - 1;
+        let hdr = format!("MSG big 1 {payload_len}\r\n");
+        connection.read_buf.extend_from_slice(hdr.as_bytes());
+        assert!(connection.try_read_op().unwrap().is_none());
+
+        let reserved_cap = connection.read_buf.capacity();
+        assert!(reserved_cap >= hdr.len() + payload_len + 2);
+        connection
+            .read_buf
+            .extend_from_slice(&vec![b'z'; payload_len]);
+        connection.read_buf.extend_from_slice(b"\r\n");
+        assert_eq!(connection.read_buf.capacity(), reserved_cap);
+        let op = connection.try_read_op().unwrap().unwrap();
+        assert!(
+            matches!(op, crate::ServerOp::Message { payload, .. } if payload.len() == payload_len)
+        );
     }
 }
